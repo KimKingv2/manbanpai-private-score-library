@@ -83,7 +83,7 @@ export const onRequest:PagesFunction<Env> = async ({request,env}) => {
     if (method === 'GET' && action === 'database-counts') {
       const schema = await getSchema(env)
       const tables = []
-      for (const table of schema.filter(item=>item.type === 'table')) {
+      for (const table of schema.filter(item=>item.type === 'table' && item.name !== 'd1_migrations')) {
         const result = await env.DB.prepare(`SELECT COUNT(*) AS count FROM ${quoteIdentifier(table.name)}`).first<{count:number}>()
         tables.push({name:table.name,count:Number(result?.count) || 0})
       }
@@ -92,7 +92,7 @@ export const onRequest:PagesFunction<Env> = async ({request,env}) => {
 
     if (method === 'GET' && action === 'database') {
       const schema = await getSchema(env)
-      const tables = schema.filter(item=>item.type === 'table')
+      const tables = schema.filter(item=>item.type === 'table' && item.name !== 'd1_migrations')
       const snapshots = []
       for (const table of tables) {
         if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(table.name)) throw new Error('資料表名稱包含不支援的字元。')
@@ -208,7 +208,7 @@ export const onRequest:PagesFunction<Env> = async ({request,env}) => {
       if (body.schemaSignature !== currentSignature) {
         return json({error:'備份與目前網站的 D1 Schema 版本不相容，已停止還原。'},409)
       }
-      const tables = schema.filter(item=>item.type === 'table')
+      const tables = schema.filter(item=>item.type === 'table' && item.name !== 'd1_migrations')
       const statements = tables.map(table=>env.DB.prepare(`DELETE FROM ${quoteIdentifier(table.name)}`))
       if (statements.length) await env.DB.batch(statements)
       return json({ok:true,tables:tables.map(table=>table.name)})
@@ -220,7 +220,7 @@ export const onRequest:PagesFunction<Env> = async ({request,env}) => {
       const body = await request.json() as {rows?:unknown}
       if (!Array.isArray(body.rows) || body.rows.length > 50) return json({error:'每次最多還原 50 筆資料列。'},400)
       const schema = await getSchema(env)
-      if (!schema.some(item=>item.type === 'table' && item.name === tableName)) return json({error:'備份中的資料表不存在於目前 Schema。'},409)
+      if (tableName === 'd1_migrations' || !schema.some(item=>item.type === 'table' && item.name === tableName)) return json({error:'備份中的資料表不存在於目前可還原的應用 Schema。'},409)
       const columnResult = await env.DB.prepare(`PRAGMA table_info(${quoteIdentifier(tableName)})`).all<{name:string}>()
       const columns = (columnResult.results || []).map(column=>String(column.name))
       if (!columns.length) return json({error:'無法讀取資料表欄位。'},500)
