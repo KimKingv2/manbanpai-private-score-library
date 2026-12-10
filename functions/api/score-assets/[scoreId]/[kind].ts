@@ -1,10 +1,11 @@
 import { getSession, isGuestNameAllowed, type CloudEnv } from '../../../_lib/auth'
+import { buildScoreAssetObjectKey, isScoreStorageContext } from '../../../_lib/storage'
 interface Env extends CloudEnv {}
 type AssetKind = 'pdf'|'mp3'|'midi'
 const json = (body: unknown, status = 200, extra: Record<string,string> = {}) => new Response(JSON.stringify(body), { status, headers:{'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store',...extra} })
 const now = () => Date.now()
 const isAssetKind = (value: string): value is AssetKind => value === 'pdf' || value === 'mp3' || value === 'midi'
-type AssetMetadata = { fileName:string; mimeType:string; sizeBytes:number; uploadedAt:number }
+type AssetMetadata = { fileName:string; mimeType:string; sizeBytes:number; uploadedAt:number; objectKey?:string }
 type AssetIndex = Partial<Record<AssetKind,AssetMetadata>>
 
 export const onRequest: PagesFunction<Env> = async ({ request, env, params }) => {
@@ -14,7 +15,17 @@ export const onRequest: PagesFunction<Env> = async ({ request, env, params }) =>
   const method = request.method.toUpperCase()
   if (!/^[A-Za-z0-9_-]{1,128}$/.test(scoreId) || !isAssetKind(kindText)) return json({error:'附件路徑格式不正確。'},400)
   const kind = kindText
-  const objectKey = `score-assets/${scoreId}/${kind}`
+  const legacyObjectKey = `score-assets/${scoreId}/${kind}`
+  const url = new URL(request.url)
+  const storageContext = {
+    scoreId,
+    title: url.searchParams.get('title') || '',
+    artist: url.searchParams.get('artist') || '',
+    type: url.searchParams.get('type') || '',
+  }
+  const readableObjectKey = isScoreStorageContext(storageContext)
+    ? buildScoreAssetObjectKey(storageContext, kind)
+    : legacyObjectKey
   const stateKey = `score-asset:${scoreId}`
   const session = await getSession(request, env)
   if (!session) return json({error:'請先登入才能存取曲譜附件。'},401)
@@ -28,7 +39,7 @@ export const onRequest: PagesFunction<Env> = async ({ request, env, params }) =>
 
     if (method === 'PUT') {
       const limits: Record<AssetKind,number> = { pdf:50*1024*1024, mp3:100*1024*1024, midi:10*1024*1024 }
-      const name = String(new URL(request.url).searchParams.get('name') || `${scoreId}.${kind === 'midi' ? 'mid' : kind}`).slice(0,255)
+      const name = String(url.searchParams.get('name') || `${scoreId}.${kind === 'midi' ? 'mid' : kind}`).slice(0,255)
       const validExtension = kind === 'pdf' ? /\.pdf$/i.test(name) : kind === 'mp3' ? /\.(mp3|mpga)$/i.test(name) : /\.(mid|midi)$/i.test(name)
       if (!validExtension) return json({error:kind === 'pdf' ? '請選擇 PDF 檔案。' : kind === 'mp3' ? '請選擇 MP3 檔案。' : '請選擇 MIDI（.mid / .midi）檔案。'},400)
       const declaredSize = Number(request.headers.get('Content-Length') || 0)
@@ -39,15 +50,15 @@ export const onRequest: PagesFunction<Env> = async ({ request, env, params }) =>
       const defaultMime = kind === 'pdf' ? 'application/pdf' : kind === 'mp3' ? 'audio/mpeg' : 'audio/midi'
       const suppliedMime = (request.headers.get('Content-Type') || defaultMime).split(';')[0].slice(0,100)
       const mimeType = kind === 'pdf' ? 'application/pdf' : kind === 'mp3' ? 'audio/mpeg' : suppliedMime
-      await env.DATA.put(objectKey,bytes,{httpMetadata:{contentType:mimeType,cacheControl:'private, no-cache'},customMetadata:{fileName:name}})
-      const metadata: AssetMetadata = {fileName:name,mimeType,sizeBytes:bytes.byteLength,uploadedAt:now()}
+      await env.DATA.put(readableObjectKey,bytes,{httpMetadata:{contentType:mimeType,cacheControl:'private, no-cache'},customMetadata:{fileName:name}})
+      const metadata: AssetMetadata = {fileName:name,mimeType,sizeBytes:bytes.byteLength,uploadedAt:now(),objectKey:readableObjectKey}
       index[kind] = metadata
       await env.DB.prepare('INSERT INTO app_state(state_key,value_json,updated_at) VALUES(?,?,?) ON CONFLICT(state_key) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at').bind(stateKey,JSON.stringify(index),now()).run()
       return json({ok:true,asset:{...metadata,url:`/api/score-assets/${encodeURIComponent(scoreId)}/${kind}`}},201)
     }
 
     if (method === 'DELETE') {
-      await env.DATA.delete(objectKey)
+      await env.DATA.delete(index[kind]?.objectKey || legacyObjectKey)
       delete index[kind]
       if (Object.keys(index).length) {
         await env.DB.prepare('UPDATE app_state SET value_json=?,updated_at=? WHERE state_key=?').bind(JSON.stringify(index),now(),stateKey).run()
@@ -60,7 +71,7 @@ export const onRequest: PagesFunction<Env> = async ({ request, env, params }) =>
     if (method === 'GET' || method === 'HEAD') {
       const metadata = index[kind]
       if (!metadata) return json({error:'找不到這份曲譜的附件。'},404)
-      const object = await env.DATA.get(objectKey,request.headers.has('Range') ? {range:request.headers} : undefined)
+      const object = await env.DATA.get(metadata.objectKey || legacyObjectKey,request.headers.has('Range') ? {range:request.headers} : undefined)
       if (!object) return json({error:'雲端附件不存在。'},404)
       const headers = new Headers()
       object.writeHttpMetadata(headers)
