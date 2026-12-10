@@ -1326,6 +1326,7 @@ export default function ScoreLibrary() {
 
       setLibraryOperationMessage('D1／R2 完整性核對通過，正在清理舊資料…')
       let cleanupCursor = ''
+      let cleanupPageCount = 0
       let firstFinalizeRequest = true
       while (true) {
         const finalizeBody:any = {restoreId}
@@ -1346,8 +1347,9 @@ export default function ScoreLibrary() {
           throw new Error('舊資料清理分頁游標無效，已保留可續作標記。')
         }
         cleanupCursor = result.cursor
+        cleanupPageCount++
         firstFinalizeRequest = false
-        setLibraryOperationMessage('新資料驗證已通過，正在清理舊資料：已移除 '+cleanupCursor+' 後續批次…')
+        setLibraryOperationMessage('新資料驗證已通過，正在清理舊資料：已完成 '+cleanupPageCount+' 批…')
       }
       finalized = true
       setLibraryOperationMessage('完整還原成功：D1／R2 前後完整性核對均通過，舊資料已清理。正在重新載入曲庫…')

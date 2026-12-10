@@ -211,9 +211,9 @@ class Sha256Accumulator {
   }
 }
 
-export async function sha256Blob(blob:Blob):Promise<string> {
+export async function sha256Stream(stream:ReadableStream<Uint8Array>):Promise<string> {
   const hasher=new Sha256Accumulator()
-  const reader=blob.stream().getReader()
+  const reader=stream.getReader()
   try {
     while (true) {
       const {done,value}=await reader.read()
@@ -224,6 +224,10 @@ export async function sha256Blob(blob:Blob):Promise<string> {
     reader.releaseLock()
   }
   return hasher.digestHex()
+}
+
+export async function sha256Blob(blob:Blob):Promise<string> {
+  return sha256Stream(blob.stream())
 }
 
 export async function writeFullBackupTar(
