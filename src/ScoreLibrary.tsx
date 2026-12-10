@@ -341,6 +341,47 @@ async function loadScoreAssetsMap(): Promise<ScoreAssetsMap> {
 
 
 type FullBackupApiObject = Omit<FullBackupObject,'archiveName'>
+type GenerationLocation = {kind:'generation';restoreId:string} | {kind:'legacy-root'} | {kind:'unknown'}
+type GenerationObjectSummary = {
+  restoreId:string
+  objectCount:number
+  bytes:number
+  oldestUploadedAt:string | null
+  newestUploadedAt:string | null
+}
+type GenerationInventoryPage = {
+  generations:GenerationObjectSummary[]
+  legacyObjects:{objectCount:number;bytes:number;oldestUploadedAt:string|null;newestUploadedAt:string|null}
+  invalidReservedObjects:{objectCount:number;bytes:number}
+  objectsScanned:number
+  state:{
+    active:GenerationLocation | null
+    rollback:GenerationLocation | null
+    stageTables:Array<{restoreId:string;tableCount:number;tableNames:string[]}>
+    cleanup:Array<{restoreId:string;status:string;startedAt:string|null;completedAt:string|null}>
+    pendingMultipart:Array<{restoreId:string;count:number}>
+    maintenance:{locked:boolean;lockedAt:number|null;activeWrites:number}
+    rollbackSnapshot:{requiredTables:number;existingTables:number;ready:boolean}
+  }
+  truncated:boolean
+  cursor:string|null
+}
+type GenerationInventoryRow = GenerationObjectSummary & {
+  stageTableCount:number
+  stageTableNames:string[]
+  pendingMultipartCount:number
+  cleanupStatus:string|null
+  status:'active'|'rollback'|'cleanup'|'staging'|'review'|'orphan-candidate'
+}
+type GenerationInventoryReport = {
+  generations:GenerationInventoryRow[]
+  legacyObjects:GenerationInventoryPage['legacyObjects']
+  invalidReservedObjects:GenerationInventoryPage['invalidReservedObjects']
+  state:GenerationInventoryPage['state']
+  objectsScanned:number
+  pageCount:number
+  scannedAt:string
+}
 function fullBackupUrl(action:string,params:Record<string,string>={}) {
   const url = new URL('/api/admin/full-backup',window.location.origin)
   url.searchParams.set('action',action)
@@ -378,6 +419,12 @@ function encodeBackupMetadata(value:unknown):string {
 function fullBackupObjectMetadata(item:FullBackupObject) {
   return {httpMetadata:item.httpMetadata || {},customMetadata:item.customMetadata || {}}
 }
+function formatGenerationBytes(bytes:number) {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B'
+  const units = ['B','KB','MB','GB','TB']
+  const power = Math.min(Math.floor(Math.log(bytes)/Math.log(1024)),units.length-1)
+  return (bytes/Math.pow(1024,power)).toFixed(power === 0 ? 0 : 2)+' '+units[power]
+}
 
 export default function ScoreLibrary() {
   const { role, name, logout } = useCloudSession()
@@ -410,6 +457,10 @@ export default function ScoreLibrary() {
   const [formError, setFormError] = useState('')
   const [libraryOperationMessage, setLibraryOperationMessage] = useState('')
   const [libraryBusy, setLibraryBusy] = useState(false)
+  const [generationInventoryOpen, setGenerationInventoryOpen] = useState(false)
+  const [generationInventoryBusy, setGenerationInventoryBusy] = useState(false)
+  const [generationInventory, setGenerationInventory] = useState<GenerationInventoryReport | null>(null)
+  const [generationInventoryError, setGenerationInventoryError] = useState('')
   const [batchTypePickerOpen, setBatchTypePickerOpen] = useState(false)
   const [batchImportType, setBatchImportType] = useState<ScoreType>('piano')
   const batchFilesInputRef = useRef<HTMLInputElement | null>(null)
@@ -818,6 +869,109 @@ export default function ScoreLibrary() {
     }
   }
 
+
+  async function refreshGenerationInventory() {
+    if (generationInventoryBusy || libraryBusy) return
+    setGenerationInventoryBusy(true)
+    setGenerationInventoryError('')
+    try {
+      const byId = new Map<string,GenerationObjectSummary>()
+      const legacyObjects = {objectCount:0,bytes:0,oldestUploadedAt:null as string|null,newestUploadedAt:null as string|null}
+      const invalidReservedObjects = {objectCount:0,bytes:0}
+      let inventoryState:GenerationInventoryPage['state'] | null = null
+      let objectsScanned = 0
+      let pageCount = 0
+      let cursor = ''
+      const mergeRange = (target:{oldestUploadedAt:string|null;newestUploadedAt:string|null},source:{oldestUploadedAt:string|null;newestUploadedAt:string|null}) => {
+        if (source.oldestUploadedAt && (!target.oldestUploadedAt || Date.parse(source.oldestUploadedAt) < Date.parse(target.oldestUploadedAt))) {
+          target.oldestUploadedAt = source.oldestUploadedAt
+        }
+        if (source.newestUploadedAt && (!target.newestUploadedAt || Date.parse(source.newestUploadedAt) > Date.parse(target.newestUploadedAt))) {
+          target.newestUploadedAt = source.newestUploadedAt
+        }
+      }
+      while (true) {
+        const page = await fullBackupJson<GenerationInventoryPage>(
+          'generation-inventory',cursor ? {cursor}:{}
+        )
+        if (!inventoryState) inventoryState = page.state
+        objectsScanned += page.objectsScanned || 0
+        pageCount++
+        for (const item of page.generations || []) {
+          let current = byId.get(item.restoreId)
+          if (!current) {
+            current = {restoreId:item.restoreId,objectCount:0,bytes:0,oldestUploadedAt:null,newestUploadedAt:null}
+            byId.set(item.restoreId,current)
+          }
+          current.objectCount += item.objectCount
+          current.bytes += item.bytes
+          mergeRange(current,item)
+        }
+        legacyObjects.objectCount += page.legacyObjects?.objectCount || 0
+        legacyObjects.bytes += page.legacyObjects?.bytes || 0
+        mergeRange(legacyObjects,page.legacyObjects || {oldestUploadedAt:null,newestUploadedAt:null})
+        invalidReservedObjects.objectCount += page.invalidReservedObjects?.objectCount || 0
+        invalidReservedObjects.bytes += page.invalidReservedObjects?.bytes || 0
+        if (!page.truncated) break
+        if (!page.cursor || page.cursor === cursor) throw new Error('R2 分頁游標無效，已停止盤點。')
+        if (pageCount >= 1000) throw new Error('R2 物件超過 100 萬件，已停止本次盤點以避免長時間占用瀏覽器。')
+        cursor = page.cursor
+      }
+      if (!inventoryState) throw new Error('未能取得 D1 Generation 狀態。')
+
+      const stageById = new Map(inventoryState.stageTables.map(item=>[item.restoreId,item] as const))
+      const cleanupById = new Map(inventoryState.cleanup.map(item=>[item.restoreId,item] as const))
+      const multipartById = new Map(inventoryState.pendingMultipart.map(item=>[item.restoreId,item.count] as const))
+      const activeId = inventoryState.active?.kind === 'generation' ? inventoryState.active.restoreId : null
+      const rollbackId = inventoryState.rollback?.kind === 'generation' ? inventoryState.rollback.restoreId : null
+      const allIds = new Set<string>([
+        ...byId.keys(),
+        ...stageById.keys(),
+        ...multipartById.keys(),
+        ...inventoryState.cleanup.filter(item=>item.status !== 'complete').map(item=>item.restoreId),
+        ...(activeId ? [activeId] : []),
+        ...(rollbackId ? [rollbackId] : [])
+      ])
+      const generations:GenerationInventoryRow[] = Array.from(allIds).map(restoreId=>{
+        const objects = byId.get(restoreId) || {
+          restoreId,objectCount:0,bytes:0,oldestUploadedAt:null,newestUploadedAt:null
+        }
+        const stage = stageById.get(restoreId)
+        const cleanup = cleanupById.get(restoreId)
+        const pendingMultipartCount = multipartById.get(restoreId) || 0
+        let status:GenerationInventoryRow['status']
+        if (restoreId === activeId) status = 'active'
+        else if (restoreId === rollbackId) status = 'rollback'
+        else if (cleanup?.status === 'cleaning') status = 'cleanup'
+        else if (cleanup && cleanup.status !== 'complete') status = 'review'
+        else if (cleanup?.status === 'complete' && (objects.objectCount > 0 || (stage?.tableCount || 0) > 0)) status = 'review'
+        else if (pendingMultipartCount > 0) status = 'staging'
+        else if ((stage?.tableCount || 0) > 0) status = 'review'
+        else if (objects.objectCount > 0) status = 'orphan-candidate'
+        else status = 'review'
+        return {
+          ...objects,
+          stageTableCount:stage?.tableCount || 0,
+          stageTableNames:stage?.tableNames || [],
+          pendingMultipartCount,
+          cleanupStatus:cleanup?.status || null,
+          status
+        }
+      })
+      const statusOrder:Record<GenerationInventoryRow['status'],number> = {
+        active:0,rollback:1,staging:2,cleanup:3,review:4,'orphan-candidate':5
+      }
+      generations.sort((a,b)=>statusOrder[a.status]-statusOrder[b.status] || b.bytes-a.bytes)
+      setGenerationInventory({
+        generations,legacyObjects,invalidReservedObjects,state:inventoryState,
+        objectsScanned,pageCount,scannedAt:new Date().toISOString()
+      })
+    } catch (error) {
+      setGenerationInventoryError(error instanceof Error ? error.message : 'Generation 乾跑盤點失敗。')
+    } finally {
+      setGenerationInventoryBusy(false)
+    }
+  }
 
   async function exportFullLibraryBackup() {
     const picker = (window as unknown as {showSaveFilePicker?: (options:unknown)=>Promise<{createWritable:()=>Promise<any>}>}).showSaveFilePicker
@@ -1741,6 +1895,10 @@ export default function ScoreLibrary() {
               <button type="button" className="score-library-button" disabled={libraryBusy} onClick={exportFullLibraryBackup}>完整備份</button>
               <button type="button" className="score-library-button" disabled={libraryBusy} onClick={() => fullBackupInputRef.current?.click()}>完整還原</button>
               <button type="button" className="score-library-button" disabled={libraryBusy} onClick={rollbackLastFullLibraryRestore}>回滾上次還原</button>
+              <button type="button" className="score-library-button" disabled={libraryBusy || generationInventoryBusy} onClick={() => {
+                setGenerationInventoryOpen(value => !value)
+                if (!generationInventoryOpen) void refreshGenerationInventory()
+              }}>Generation 乾跑盤點</button>
               <button type="button" className="score-library-button" disabled={libraryBusy} onClick={exportLibraryBackup}>JSON 匯出</button>
               <button type="button" className="score-library-button" disabled={libraryBusy} onClick={() => backupInputRef.current?.click()}>JSON 匯入</button>
               <button type="button" className="score-library-button" onClick={() => { void openNoticeManager() }}>朋友訪問管理</button>
@@ -1758,6 +1916,92 @@ export default function ScoreLibrary() {
         <input ref={mp3FileInputRef} type="file" accept={ASSET_KIND_CONFIG.mp3.accept} hidden onChange={(event) => { void handleAssetFile('mp3', event.currentTarget.files?.[0]); event.currentTarget.value = '' }} />
         <input ref={midiFileInputRef} type="file" accept={ASSET_KIND_CONFIG.midi.accept} hidden onChange={(event) => { void handleAssetFile('midi', event.currentTarget.files?.[0]); event.currentTarget.value = '' }} />
         <input ref={coverImageInputRef} type="file" accept=".jpg,.jpeg,.png,.webp,.gif,image/jpeg,image/png,image/webp,image/gif" hidden onChange={(event) => { handleCoverImageFile(event.currentTarget.files?.[0]); event.currentTarget.value = '' }} />
+
+        {isAdmin && generationInventoryOpen && (
+          <section aria-label="Generation 乾跑盤點報告" style={{margin:'0 0 16px',padding:'18px',border:'1px solid rgba(186,165,231,.24)',borderRadius:16,background:'rgba(25,19,39,.92)',color:'#e8e1f4',boxShadow:'0 12px 36px rgba(8,5,18,.2)'}}>
+            <div style={{display:'flex',alignItems:'center',justifyContent:'space-between',gap:12,flexWrap:'wrap'}}>
+              <div>
+                <div style={{fontSize:15,fontWeight:800,letterSpacing:'.2px'}}>Generation 管理 · 只讀乾跑</div>
+                <div style={{marginTop:4,fontSize:11,color:'#a99dbb'}}>只盤點 R2 與 D1，不會建立、修改或刪除任何資料。</div>
+              </div>
+              <div style={{display:'flex',gap:8,flexWrap:'wrap'}}>
+                <button type="button" className="score-library-button" disabled={generationInventoryBusy || libraryBusy} onClick={() => { void refreshGenerationInventory() }}>
+                  {generationInventoryBusy ? '正在盤點…' : '重新盤點'}
+                </button>
+                <button type="button" className="score-library-button" onClick={() => setGenerationInventoryOpen(false)}>收起</button>
+              </div>
+            </div>
+            {generationInventoryBusy && <p role="status" style={{margin:'14px 0 0',fontSize:12,color:'#c7b9df'}}>正在逐頁掃描 R2 物件並核對 D1 還原狀態…</p>}
+            {generationInventoryError && <p role="alert" style={{margin:'14px 0 0',fontSize:12,color:'#ffc5bd'}}>{generationInventoryError}</p>}
+            {generationInventory && (
+              <div style={{marginTop:14}}>
+                <div style={{display:'flex',gap:8,flexWrap:'wrap',fontSize:11,color:'#cbbfe0'}}>
+                  <span>掃描 {generationInventory.objectsScanned.toLocaleString()} 個 R2 物件</span>
+                  <span>·</span><span>{generationInventory.pageCount} 頁</span>
+                  <span>·</span><span>{generationInventory.generations.length} 個 Generation／候選紀錄</span>
+                  <span>·</span><span>報告時間 {new Date(generationInventory.scannedAt).toLocaleString()}</span>
+                </div>
+                <div style={{display:'flex',gap:14,flexWrap:'wrap',marginTop:10,fontSize:12}}>
+                  <span>Active：{generationInventory.generations.filter(item=>item.status==='active').length}</span>
+                  <span>Rollback：{generationInventory.generations.filter(item=>item.status==='rollback').length}</span>
+                  <span>暫存／清理：{generationInventory.generations.filter(item=>item.status==='staging'||item.status==='cleanup').length}</span>
+                  <span>待確認：{generationInventory.generations.filter(item=>item.status==='review').length}</span>
+                  <span>Orphan 候選：{generationInventory.generations.filter(item=>item.status==='orphan-candidate').length}</span>
+                </div>
+                <div style={{marginTop:12,paddingTop:12,borderTop:'1px solid rgba(186,165,231,.16)',fontSize:12,lineHeight:1.8}}>
+                  <div><strong>舊根目錄資料：</strong>{generationInventory.legacyObjects.objectCount.toLocaleString()} 件 · {formatGenerationBytes(generationInventory.legacyObjects.bytes)} · {
+                    [generationInventory.state.active?.kind === 'legacy-root' ? 'Active' : '',generationInventory.state.rollback?.kind === 'legacy-root' ? 'Rollback' : ''].filter(Boolean).join('／') || '未納入 generation 指標，僅列示、不作清理候選'
+                  }</div>
+                  <div><strong>D1 回滾快照：</strong>{generationInventory.state.rollbackSnapshot.existingTables} / {generationInventory.state.rollbackSnapshot.requiredTables} 張 previous tables · {
+                    generationInventory.state.rollbackSnapshot.ready ? '資料表齊備' : '尚未完整／目前不可確認'
+                  }</div>
+                  <div><strong>維護狀態：</strong>{generationInventory.state.maintenance.locked ? '維護鎖已開啟' : '維護鎖未開啟'} · 活躍寫入 {generationInventory.state.maintenance.activeWrites}</div>
+                  <div><strong>保留政策：</strong>尚未設定保留份數或天數；本報告只列出候選，不會刪除。</div>
+                </div>
+                {(generationInventory.state.maintenance.locked || generationInventory.state.maintenance.activeWrites > 0) && (
+                  <p style={{margin:'10px 0',color:'#f2d19a',fontSize:12}}>盤點時偵測到還原維護鎖或活躍寫入，R2／D1 並非同一個原子快照。請等操作結束後重新盤點，不要據此清理。</p>
+                )}
+                {generationInventory.generations.length === 0 ? (
+                  <p style={{margin:'12px 0 0',fontSize:12,color:'#b8abc9'}}>目前沒有找到已建立的 generation 版本資料夾或 D1 暫存紀錄。</p>
+                ) : (
+                  <div style={{display:'grid',gap:8,marginTop:12}}>
+                    {generationInventory.generations.map(item=>{
+                      const statusLabel = item.status === 'active' ? 'Active · 正式使用' :
+                        item.status === 'rollback' ? 'Rollback · 回滾保留' :
+                        item.status === 'staging' ? 'Staging · 有未完成 Multipart' :
+                        item.status === 'cleanup' ? 'Cleanup · 清理進行中' :
+                        item.status === 'orphan-candidate' ? 'Orphan 候選 · 未找到指標或暫存依據' :
+                        '待人工確認 · 不可自動清理'
+                      return (
+                        <div key={item.restoreId} style={{display:'flex',alignItems:'flex-start',justifyContent:'space-between',gap:12,flexWrap:'wrap',padding:'10px 12px',border:'1px solid rgba(186,165,231,.14)',borderRadius:10,background:'rgba(255,255,255,.025)'}}>
+                          <div style={{minWidth:180,flex:'1 1 240px'}}>
+                            <div style={{fontSize:12,fontWeight:750}}>{statusLabel}</div>
+                            <code style={{display:'block',marginTop:4,fontSize:10,color:'#b6a8d0',overflowWrap:'anywhere'}}>{item.restoreId}</code>
+                          </div>
+                          <div style={{display:'flex',gap:14,flexWrap:'wrap',fontSize:11,color:'#cbbfe0'}}>
+                            <span>R2 {item.objectCount.toLocaleString()} 件 · {formatGenerationBytes(item.bytes)}</span>
+                            <span title={item.stageTableNames.join(', ')}>D1 暫存 {item.stageTableCount} 張</span>
+                            <span>Multipart {item.pendingMultipartCount}</span>
+                            <span>物件時間 {item.oldestUploadedAt ? new Date(item.oldestUploadedAt).toLocaleString() : '未知'} ～ {item.newestUploadedAt ? new Date(item.newestUploadedAt).toLocaleString() : '未知'}</span>
+                          </div>
+                        </div>
+                      )
+                    })}
+                  </div>
+                )}
+                {generationInventory.invalidReservedObjects.objectCount > 0 && (
+                  <p style={{margin:'10px 0 0',fontSize:12,color:'#f2d19a'}}>另有 {generationInventory.invalidReservedObjects.objectCount} 件格式不符的保留前綴物件（{formatGenerationBytes(generationInventory.invalidReservedObjects.bytes)}），列為異常，不列入候選。</p>
+                )}
+                {generationInventory.state.cleanup.length > 0 && (
+                  <div style={{marginTop:12,fontSize:11,color:'#a99dbb',lineHeight:1.7}}>
+                    清理標記：{generationInventory.state.cleanup.map(item=>item.restoreId.slice(0,8)+'… '+item.status).join('；')}
+                  </div>
+                )}
+                <p style={{margin:'12px 0 0',fontSize:11,color:'#a99dbb',lineHeight:1.7}}>盤點不是 D1／R2 的跨服務原子快照；若盤點期間有人編輯、上傳、還原或回滾，請等操作結束後重新盤點。Orphan 候選仍不是刪除授權。舊版還原留下的 D1 暫存表若沒有建立時間標記，會列為待人工確認；實際清理前仍須核對備份、回滾需求及完整的還原狀態。</p>
+              </div>
+            )}
+          </section>
+        )}
 
         <div className="score-library-layout">
           <aside className="score-library-panel">
