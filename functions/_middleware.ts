@@ -23,10 +23,12 @@ export const onRequest: PagesFunction<Env> = async (context) => {
       }
     }
 
-    // Restore staging endpoints only write isolated shadow tables and a separate
-    // R2 generation. The final commit/rollback endpoint owns the maintenance lock.
-    const isRestoreControlPlane = path === '/api/admin/full-backup'
-    if (path.startsWith('/api/') && method !== 'GET' && method !== 'HEAD' && !isRestoreControlPlane) {
+    // Stage uploads and cleanup operations also take write leases so a final
+    // cutover cannot overlap a request that is still mutating a generation.
+    // Commit and rollback acquire the exclusive maintenance lock themselves.
+    const restoreAction = path === '/api/admin/full-backup' ? url.searchParams.get('action') : null
+    const ownsRestoreGate = restoreAction === 'restore-stage-commit' || restoreAction === 'restore-rollback'
+    if (path.startsWith('/api/') && method !== 'GET' && method !== 'HEAD' && !ownsRestoreGate) {
       leaseKey = await acquireApplicationWriteLease(context.env.DB)
       if (!leaseKey) {
         return json({
