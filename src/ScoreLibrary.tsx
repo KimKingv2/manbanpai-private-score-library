@@ -928,7 +928,9 @@ export default function ScoreLibrary() {
         ...byId.keys(),
         ...stageById.keys(),
         ...multipartById.keys(),
-        ...inventoryState.cleanup.filter(item=>item.status !== 'complete').map(item=>item.restoreId)
+        ...inventoryState.cleanup.filter(item=>item.status !== 'complete').map(item=>item.restoreId),
+        ...(activeId ? [activeId] : []),
+        ...(rollbackId ? [rollbackId] : [])
       ])
       const generations:GenerationInventoryRow[] = Array.from(allIds).map(restoreId=>{
         const objects = byId.get(restoreId) || {
@@ -1996,7 +1998,7 @@ export default function ScoreLibrary() {
                     清理標記：{generationInventory.state.cleanup.map(item=>item.restoreId.slice(0,8)+'… '+item.status).join('；')}
                   </div>
                 )}
-                <p style={{margin:'12px 0 0',fontSize:11,color:'#a99dbb',lineHeight:1.7}}>Orphan 候選仍不是刪除授權。舊版還原留下的 D1 暫存表若沒有建立時間標記，會列為待人工確認；實際清理前仍須核對備份、回滾需求及完整的還原狀態。</p>
+                <p style={{margin:'12px 0 0',fontSize:11,color:'#a99dbb',lineHeight:1.7}}>盤點不是 D1／R2 的跨服務原子快照；若盤點期間有人編輯、上傳、還原或回滾，請等操作結束後重新盤點。Orphan 候選仍不是刪除授權。舊版還原留下的 D1 暫存表若沒有建立時間標記，會列為待人工確認；實際清理前仍須核對備份、回滾需求及完整的還原狀態。</p>
               </div>
             )}
           </section>

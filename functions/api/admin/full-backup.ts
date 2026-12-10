@@ -336,6 +336,9 @@ export const onRequest:PagesFunction<Env> = async ({request,env}) => {
         stageTables.set(match[1],names)
       }
       const previousTableCount = tableNames.filter(name=>/^__mb_restore_previous_[A-Za-z_][A-Za-z0-9_]{0,62}$/.test(name)).length
+      const previousTablesReady = baseTables.length > 0 && baseTables.every(table=>
+        tableNames.includes(restorePreviousTableName(table.name))
+      )
 
       const cleanup = new Map<string,{restoreId:string;status:string;startedAt:string|null;completedAt:string|null}>()
       const pendingMultipart = new Map<string,number>()
@@ -382,7 +385,7 @@ export const onRequest:PagesFunction<Env> = async ({request,env}) => {
           cleanup:Array.from(cleanup.values()),
           pendingMultipart:Array.from(pendingMultipart.entries()).map(([restoreId,count])=>({restoreId,count})),
           maintenance:{locked:gate.locked,lockedAt:gate.lockedAt,activeWrites},
-          rollbackSnapshot:{requiredTables:baseTables.length,existingTables:previousTableCount,ready:baseTables.length>0 && previousTableCount===baseTables.length}
+          rollbackSnapshot:{requiredTables:baseTables.length,existingTables:previousTableCount,ready:previousTablesReady}
         },
         truncated:objectPage.truncated,
         cursor:objectPage.truncated ? objectPage.cursor : null
