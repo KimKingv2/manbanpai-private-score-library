@@ -818,6 +818,203 @@ export default function ScoreLibrary() {
     }
   }
 
+
+  async function exportFullLibraryBackup() {
+    const picker = (window as unknown as {showSaveFilePicker?: (options:unknown)=>Promise<{createWritable:()=>Promise<any>}>}).showSaveFilePicker
+    if (!picker) {
+      setLibraryOperationMessage('完整備份需要支援 File System Access API 的桌面 Chrome／Edge。請使用桌面瀏覽器操作。')
+      return
+    }
+    let fileHandle:{createWritable:()=>Promise<any>}
+    try {
+      fileHandle = await picker.call(window,{
+        suggestedName:'慢半拍譜間-完整備份-'+new Date().toISOString().slice(0,10)+'.tar',
+        types:[{description:'慢半拍譜間完整備份',accept:{'application/x-tar':['.tar']}}]
+      }) as {createWritable:()=>Promise<any>}
+    } catch (error) {
+      if (error instanceof DOMException && error.name === 'AbortError') return
+      setLibraryOperationMessage(error instanceof Error ? '無法建立備份檔：'+error.message : '無法建立備份檔。')
+      return
+    }
+
+    setLibraryBusy(true)
+    setLibraryOperationMessage('正在讀取 D1 資料與 R2 全部物件清單…')
+    let writable:any = null
+    try {
+      const database = await fullBackupJson<FullBackupDatabase>('database')
+      const rawObjects = await listFullBackupObjects()
+      const objects:FullBackupObject[] = rawObjects.map((item,index)=>({
+        ...item,
+        archiveName:'objects/'+String(index).padStart(8,'0')+'.bin'
+      }))
+      const manifest:FullBackupManifest = {
+        format:'ManbanpaiFullBackup',
+        version:1,
+        createdAt:new Date().toISOString(),
+        schemaSignature:database.schemaSignature,
+        databaseTables:database.tables.map(table=>({name:table.name,columns:table.columns,rowCount:table.rows.length})),
+        objects,
+        totals:{objectCount:objects.length,bytes:objects.reduce((sum,item)=>sum+item.size,0)}
+      }
+      writable = await fileHandle.createWritable()
+      await writeFullBackupTar(writable,manifest,database,async key=>{
+        return await fetch(fullBackupUrl('object',{key}),{credentials:'same-origin',cache:'no-store'})
+      },(completed,total,key)=>{
+        setLibraryOperationMessage('正在備份 R2：'+completed.toLocaleString()+' / '+total.toLocaleString()+' 件 · '+key)
+      })
+      const sizeGb = manifest.totals.bytes / (1024*1024*1024)
+      setLibraryOperationMessage('完整備份完成：D1 '+database.tables.length+' 張資料表、R2 '+objects.length.toLocaleString()+' 個物件（原始資料約 '+sizeGb.toFixed(2)+' GiB）。檔案已儲存到你選擇的位置。')
+    } catch (error) {
+      await writable?.abort?.(error).catch(()=>undefined)
+      setLibraryOperationMessage(error instanceof Error ? '完整備份失敗：'+error.message : '完整備份失敗。')
+    } finally {
+      setLibraryBusy(false)
+    }
+  }
+
+  async function handleFullLibraryBackupImport(file:File | undefined) {
+    if (!file) return
+    setLibraryBusy(true)
+    setLibraryOperationMessage('正在檢查完整備份檔…')
+    let databaseReset = false
+    try {
+      const archive = await parseFullBackupTar(file)
+      const manifest = archive.manifest
+      const database = archive.database
+      const objects = archive.objects
+      if (manifest.format !== 'ManbanpaiFullBackup' || manifest.version !== 1) throw new Error('不支援這個完整備份格式或版本。')
+      if (!Array.isArray(manifest.objects) || !Array.isArray(manifest.databaseTables) ||
+          manifest.objects.length !== manifest.totals?.objectCount || objects.size !== manifest.objects.length) {
+        throw new Error('備份 Manifest 與實際 TAR 內容數量不一致。')
+      }
+      if (database.schemaSignature !== manifest.schemaSignature || !Array.isArray(database.tables)) {
+        throw new Error('備份中的 D1 資料與 Manifest 不一致。')
+      }
+      const currentSchema = await fullBackupJson<{schemaSignature:string}>('database-schema')
+      if (currentSchema.schemaSignature !== manifest.schemaSignature) {
+        throw new Error('備份的 D1 Schema 與目前網站版本不同。請先使用相容版本的網站還原；雲端資料未修改。')
+      }
+      const tableSummary = new Map(manifest.databaseTables.map(table=>[table.name,table]))
+      if (database.tables.length !== manifest.databaseTables.length ||
+          database.tables.some(table=>{
+            const expected = tableSummary.get(table.name)
+            return !expected || expected.rowCount !== table.rows.length ||
+              expected.columns.join('|') !== table.columns.join('|')
+          })) {
+        throw new Error('備份中的 D1 資料表清單、欄位或資料列數不一致。')
+      }
+      const objectKeys = new Set<string>()
+      for (let index=0;index<manifest.objects.length;index++) {
+        const item = manifest.objects[index]
+        const expectedArchiveName = 'objects/'+String(index).padStart(8,'0')+'.bin'
+        if (!item.key || item.key.length > 1024 || item.key.includes(String.fromCharCode(0)) ||
+            item.archiveName !== expectedArchiveName || objectKeys.has(item.key)) {
+          throw new Error('備份包含無效或重複的 R2 Object Key。')
+        }
+        const blob = objects.get(item.archiveName)
+        if (!blob || blob.size !== item.size) throw new Error('備份物件缺失或大小不符：'+item.key)
+        objectKeys.add(item.key)
+      }
+      const liveObjects = await listFullBackupObjects()
+      const sizeGiB = file.size/(1024*1024*1024)
+      const approved = window.confirm(
+        '即將完整還原「慢半拍譜間」\n\n'+
+        '備份日期：'+new Date(manifest.createdAt).toLocaleString()+'\n'+
+        'D1 資料表：'+database.tables.length+' 張\n'+
+        'R2 物件：'+manifest.objects.length.toLocaleString()+' 個\n'+
+        '備份檔案：'+sizeGiB.toFixed(2)+' GiB\n\n'+
+        '這會覆蓋目前 D1 資料，並以備份內容取代整個 R2 Bucket；備份中沒有的 R2 物件也會在最後刪除。\n\n'+
+        '強烈建議先下載目前的「完整備份」。確定要繼續嗎？'
+      )
+      if (!approved) {
+        setLibraryOperationMessage('已取消完整還原，雲端資料未修改。')
+        return
+      }
+
+      for (let index=0;index<manifest.objects.length;index++) {
+        const item = manifest.objects[index]
+        const blob = objects.get(item.archiveName)!
+        const metadataToken = encodeBackupMetadata(fullBackupObjectMetadata(item))
+        if (blob.size <= 32*1024*1024) {
+          const response = await fetch(fullBackupUrl('restore-object',{key:item.key}),{
+            method:'PUT',credentials:'same-origin',headers:{'X-Backup-Metadata':metadataToken},body:blob
+          })
+          const payload = await response.json().catch(()=>({})) as {error?:string}
+          if (!response.ok) throw new Error(payload.error || '還原 R2 物件失敗：'+item.key+'（HTTP '+response.status+'）。')
+        } else {
+          const started = await fullBackupJson<{uploadId:string}>('restore-multipart-start',{},{
+            method:'POST',headers:{'Content-Type':'application/json'},
+            body:JSON.stringify({key:item.key,metadata:metadataToken})
+          })
+          const parts:Array<{partNumber:number;etag:string}> = []
+          const partSize = 8*1024*1024
+          try {
+            let partNumber = 1
+            for (let offset=0;offset<blob.size;offset+=partSize,partNumber++) {
+              const chunk = blob.slice(offset,Math.min(offset+partSize,blob.size))
+              const response = await fetch(fullBackupUrl('restore-multipart-part',{
+                key:item.key,uploadId:started.uploadId,partNumber:String(partNumber)
+              }),{method:'PUT',credentials:'same-origin',body:chunk})
+              const payload = await response.json().catch(()=>({})) as {error?:string;part?:{partNumber:number;etag:string}}
+              if (!response.ok || !payload.part?.etag) throw new Error(payload.error || '上傳分塊失敗：'+item.key+' 第 '+partNumber+' 塊。')
+              parts.push(payload.part)
+            }
+            await fullBackupJson('restore-multipart-complete',{},{
+              method:'POST',headers:{'Content-Type':'application/json'},
+              body:JSON.stringify({key:item.key,uploadId:started.uploadId,parts})
+            })
+          } catch (error) {
+            await fullBackupJson('restore-multipart-abort',{},{
+              method:'POST',headers:{'Content-Type':'application/json'},
+              body:JSON.stringify({key:item.key,uploadId:started.uploadId})
+            }).catch(()=>undefined)
+            throw error
+          }
+        }
+        const head = await fetch(fullBackupUrl('object',{key:item.key}),{method:'HEAD',credentials:'same-origin',cache:'no-store'})
+        if (!head.ok || Number(head.headers.get('Content-Length')) !== item.size) throw new Error('R2 物件還原後驗證失敗：'+item.key)
+        setLibraryOperationMessage('正在還原 R2：'+(index+1).toLocaleString()+' / '+manifest.objects.length.toLocaleString()+' 件')
+      }
+
+      setLibraryOperationMessage('R2 檔案已恢復，正在重建 D1 資料表…')
+      await fullBackupJson('restore-database-reset',{},{
+        method:'POST',headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({schemaSignature:manifest.schemaSignature})
+      })
+      databaseReset = true
+      for (const table of database.tables) {
+        for (let offset=0;offset<table.rows.length;offset+=50) {
+          const rows = table.rows.slice(offset,offset+50)
+          await fullBackupJson('restore-database-table',{table:table.name},{
+            method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({rows})
+          })
+          setLibraryOperationMessage('正在還原 D1：'+table.name+' · '+Math.min(offset+rows.length,table.rows.length).toLocaleString()+' / '+table.rows.length.toLocaleString()+' 筆')
+        }
+      }
+      const extras = liveObjects.map(item=>item.key).filter(key=>!objectKeys.has(key))
+      for (let offset=0;offset<extras.length;offset+=500) {
+        await fullBackupJson('delete-objects',{},{
+          method:'DELETE',headers:{'Content-Type':'application/json'},
+          body:JSON.stringify({keys:extras.slice(offset,offset+500)})
+        })
+      }
+      const counts = await fullBackupJson<{tables:Array<{name:string;count:number}>}>('database-counts')
+      const mismatched = database.tables.filter(table=>counts.tables.find(item=>item.name===table.name)?.count !== table.rows.length)
+      if (mismatched.length) throw new Error('D1 還原後資料列數核對失敗：'+mismatched.map(table=>table.name).join('、'))
+      setLibraryOperationMessage('完整還原成功。正在重新載入曲庫…')
+      window.setTimeout(()=>window.location.reload(),900)
+    } catch (error) {
+      const message = error instanceof Error ? error.message : '完整還原失敗。'
+      setLibraryOperationMessage(
+        databaseReset
+          ? '完整還原未完成：'+message+'。D1 已開始重建，可能只還原部分資料；請不要繼續編輯，使用同一份完整備份重新執行還原。'
+          : '完整還原未完成：'+message+'。D1 尚未開始覆蓋；若錯誤發生於 R2 上傳期間，部分 R2 物件可能已被更新，請修正問題後使用完整備份重新執行。'
+      )
+    } finally {
+      setLibraryBusy(false)
+    }
+  }
+
   async function handleBackupImport(file: File | undefined) {
     if (!file) return
     setLibraryBusy(true)
