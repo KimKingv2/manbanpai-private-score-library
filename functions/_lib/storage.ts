@@ -3,8 +3,8 @@ export const RESTORE_OBJECT_ROOT = '__mb_generation/'
 
 export type RestoreControl = {
   activePrefix:string
-  rollbackPrefix?:string | null
-  restoreId?:string | null
+  rollbackPrefix:string | null
+  restoreId:string | null
   committedAt?:string
   rolledBackAt?:string
 }
@@ -15,22 +15,32 @@ const VALID_PREFIX = /^__mb_generation\/[a-f0-9]{32}\/$/
 export async function getRestoreControl(db:D1Database):Promise<RestoreControl> {
   const row = await db.prepare('SELECT value_json FROM app_state WHERE state_key=?')
     .bind(RESTORE_CONTROL_KEY).first<{value_json:string}>()
-  if (!row?.value_json) return EMPTY_CONTROL
+  if (!row) return EMPTY_CONTROL
   try {
-    const parsed = JSON.parse(row.value_json) as Partial<RestoreControl>
-    const activePrefix = typeof parsed.activePrefix === 'string' ? parsed.activePrefix : ''
-    const rollbackPrefix = typeof parsed.rollbackPrefix === 'string' ? parsed.rollbackPrefix : null
-    if (activePrefix && !VALID_PREFIX.test(activePrefix)) return EMPTY_CONTROL
-    if (rollbackPrefix && !VALID_PREFIX.test(rollbackPrefix)) return EMPTY_CONTROL
+    const parsed = JSON.parse(row.value_json) as Partial<RestoreControl> | null
+    if (!parsed || typeof parsed !== 'object' || typeof parsed.activePrefix !== 'string') {
+      throw new Error('Storage control record has an invalid shape.')
+    }
+    const activePrefix = parsed.activePrefix
+    const rollbackPrefix = parsed.rollbackPrefix === null || typeof parsed.rollbackPrefix === 'string'
+      ? parsed.rollbackPrefix
+      : null
+    if ((activePrefix && !VALID_PREFIX.test(activePrefix)) ||
+        (rollbackPrefix && !VALID_PREFIX.test(rollbackPrefix))) {
+      throw new Error('Storage generation prefix is invalid.')
+    }
+    if (parsed.rollbackPrefix !== null && typeof parsed.rollbackPrefix !== 'string') {
+      throw new Error('Rollback generation prefix is invalid.')
+    }
     return {
       activePrefix,
       rollbackPrefix,
-      restoreId:typeof parsed.restoreId === 'string' ? parsed.restoreId : null,
+      restoreId:typeof parsed.restoreId === 'string' && /^[a-f0-9]{32}$/.test(parsed.restoreId) ? parsed.restoreId : null,
       committedAt:typeof parsed.committedAt === 'string' ? parsed.committedAt : undefined,
       rolledBackAt:typeof parsed.rolledBackAt === 'string' ? parsed.rolledBackAt : undefined
     }
   } catch {
-    return EMPTY_CONTROL
+    throw new Error('還原儲存版本指標損毀，系統已停止存取 R2，避免讀取錯誤版本。')
   }
 }
 
