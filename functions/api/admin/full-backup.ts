@@ -514,6 +514,21 @@ export const onRequest:PagesFunction<Env> = async ({request,env}) => {
         if (control.activePrefix === newPrefix && control.restoreId === body.restoreId) {
           return json({ok:true,alreadyCommitted:true,rollbackAvailable:true})
         }
+        if (control.rollbackPrefix === newPrefix) {
+          return json({error:'這個版本仍被保留作為回滾版本，不能重新覆蓋。'},409)
+        }
+        const pendingMultipartPrefix = RESTORE_MULTIPART_PREFIX+body.restoreId+':'
+        const pendingMultipart = await env.DB.prepare(
+          'SELECT COUNT(*) AS count FROM app_state WHERE substr(state_key,1,?)=?'
+        ).bind(pendingMultipartPrefix.length,pendingMultipartPrefix).first<{count:number}>()
+        if (Number(pendingMultipart?.count)||0) {
+          return json({error:'此還原版本仍有未完成的 R2 Multipart 上傳，請先完成或取消分塊上傳。',code:'MULTIPART_UPLOAD_PENDING'},409)
+        }
+        const cleanupMarker = await env.DB.prepare('SELECT value_json FROM app_state WHERE state_key=?')
+          .bind(RESTORE_CLEANUP_PREFIX+body.restoreId).first<{value_json:string}>()
+        if (cleanupMarker) {
+          return json({error:'此還原版本已進入清理流程，不能再切換為正式版本。'},409)
+        }
 
         const statements:D1PreparedStatement[] = []
         for (const table of validatedTables) {
@@ -605,23 +620,72 @@ export const onRequest:PagesFunction<Env> = async ({request,env}) => {
       const restoreId = url.searchParams.get('restoreId')
       if (!isRestoreId(restoreId)) return json({error:'還原工作識別碼不正確。'},400)
       const prefix = stagingStoragePrefix(restoreId)
-      const control = await getRestoreControl(env.DB)
-      if (control.activePrefix === prefix || control.rollbackPrefix === prefix) {
-        return json({error:'這個儲存版本仍是正式使用版本或保留中的回滾版本，不能清理。'},409)
+      const cleanupOwner = 'cleanup:'+restoreId
+      if (!await acquireRestoreWriteLock(env.DB,cleanupOwner)) {
+        return json({error:'另一項還原／回滾／清理操作正在進行，請稍後重試。',code:'RESTORE_IN_PROGRESS'},423)
       }
-      const cursor = url.searchParams.get('cursor') || undefined
-      const result = await env.DATA.list({prefix,limit:500,...(cursor?{cursor}:{})})
-      const keys = (result.objects||[]).map(item=>item.key)
-      if (keys.length) await env.DATA.delete(keys)
-      if (!result.truncated) {
-        const schema = await getSchema(env)
-        const statements:D1PreparedStatement[] = []
-        for (const table of schema.filter(item=>item.type === 'table' && item.name !== 'd1_migrations')) {
-          statements.push(env.DB.prepare('DROP TABLE IF EXISTS '+quoteIdentifier(restoreStageTableName(restoreId,table.name))))
+      try {
+        const activeWrites = await waitForApplicationWritesToDrain(env)
+        if (activeWrites > 0) {
+          return json({error:'仍有寫入請求尚未完成，為避免資料競態已取消清理。請稍後重試。',code:'WRITE_DRAIN_TIMEOUT',activeWrites},409)
         }
-        if (statements.length) await env.DB.batch(statements)
+
+        const control = await getRestoreControl(env.DB)
+        if (control.activePrefix === prefix || control.rollbackPrefix === prefix) {
+          return json({error:'這個儲存版本仍是正式使用版本或保留中的回滾版本，不能清理。'},409)
+        }
+        const markerKey = RESTORE_CLEANUP_PREFIX+restoreId
+        const existingMarker = await env.DB.prepare('SELECT value_json FROM app_state WHERE state_key=?')
+          .bind(markerKey).first<{value_json:string}>()
+        if (existingMarker) {
+          try {
+            const marker = JSON.parse(existingMarker.value_json) as {status?:string}
+            if (marker.status === 'complete') return json({ok:true,deleted:0,truncated:false,alreadyCleaned:true})
+          } catch {
+            return json({error:'暫存清理標記格式不正確，已拒絕執行。'},500)
+          }
+        } else {
+          await env.DB.prepare('INSERT INTO app_state(state_key,value_json,updated_at) VALUES(?,?,?)')
+            .bind(markerKey,JSON.stringify({status:'cleaning',startedAt:new Date().toISOString()}),Date.now()).run()
+        }
+
+        // Abort unfinished multipart uploads recorded for this generation. The
+        // cleanup marker prevents a concurrent commit from activating this prefix.
+        const pendingMultipartPrefix = RESTORE_MULTIPART_PREFIX+restoreId+':'
+        const pendingUploads = await env.DB.prepare(
+          'SELECT state_key,value_json FROM app_state WHERE substr(state_key,1,?)=?'
+        ).bind(pendingMultipartPrefix.length,pendingMultipartPrefix).all<{state_key:string;value_json:string}>()
+        for (const uploadRow of pendingUploads.results || []) {
+          try {
+            const uploadMeta = JSON.parse(uploadRow.value_json) as {key?:unknown;uploadId?:unknown}
+            if (isObjectKey(uploadMeta.key) && typeof uploadMeta.uploadId === 'string' && uploadMeta.uploadId) {
+              await env.DATA.resumeMultipartUpload(prefix+uploadMeta.key,uploadMeta.uploadId).abort()
+            }
+          } catch (error) {
+            console.warn('[慢半拍完整備份] Could not abort a pending multipart upload during cleanup:',error)
+          }
+          await env.DB.prepare('DELETE FROM app_state WHERE state_key=?').bind(uploadRow.state_key).run()
+        }
+
+        const cursor = url.searchParams.get('cursor') || undefined
+        const result = await env.DATA.list({prefix,limit:500,...(cursor?{cursor}:{})})
+        const keys = (result.objects||[]).map(item=>item.key)
+        if (keys.length) await env.DATA.delete(keys)
+        if (!result.truncated) {
+          const schema = await getSchema(env)
+          const statements:D1PreparedStatement[] = []
+          for (const table of schema.filter(item=>item.type === 'table' && item.name !== 'd1_migrations')) {
+            statements.push(env.DB.prepare('DROP TABLE IF EXISTS '+quoteIdentifier(restoreStageTableName(restoreId,table.name))))
+          }
+          if (statements.length) await env.DB.batch(statements)
+          await env.DB.prepare('UPDATE app_state SET value_json=?,updated_at=? WHERE state_key=?')
+            .bind(JSON.stringify({status:'complete',completedAt:new Date().toISOString()}),Date.now(),markerKey).run()
+        }
+        return json({ok:true,deleted:keys.length,truncated:result.truncated,cursor:result.truncated?result.cursor:null})
+      } finally {
+        try { await releaseRestoreWriteLock(env.DB,cleanupOwner) }
+        catch (error) { console.error('[慢半拍完整備份] Failed to release cleanup write lock:',error) }
       }
-      return json({ok:true,deleted:keys.length,truncated:result.truncated,cursor:result.truncated?result.cursor:null})
     }
 
     return json({error:'找不到完整備份 API 路由。'},404)
