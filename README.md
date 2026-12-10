@@ -128,21 +128,22 @@ GitHub Actions 工作流程位於 `.github/workflows/pages-deployment.yml`。當
 
 專案使用的鋼琴與吉他取樣音源具有各自的來源與授權條件。請保留 [`AUDIO_ATTRIBUTION.md`](./AUDIO_ATTRIBUTION.md) 中的資訊；若重新散布相關音源，也請遵守其授權要求。
 
-## 完整備份與還原
+## 完整備份與覆蓋還原
 
-管理員頁面提供完整曲庫備份、暫存式還原與上一版本回滾：
+管理員頁面將完整資料保護收斂為兩個主要操作：
 
-- **完整備份：** 下載單一 `.tar`，含 D1 應用資料表分頁、R2 活動版本的全部物件原始 bytes、Object Key、HTTP Metadata 與 Custom Metadata。
-- **完整還原：** 先把 R2 物件寫入獨立的 `__mb_generation/{restoreId}/` 前綴，再把 D1 rows 寫入影子表。系統核對頁數、欄位、row counts、每個 R2 物件大小，以及 D1 中 MusicXML／PDF／MP3／MIDI／封面／音源的檔案引用後，才執行最後切換。
-- **原子切換：** D1 使用一個 `D1Database.batch()` 事務保存目前應用資料表快照、替換 D1 rows，並更新活動 R2 generation prefix。Cloudflare D1 保證 batch 中所有語句同一事務提交，任一語句失敗則整批回滾；R2 新檔在切換前已完整上傳，因此不再需要在切換時逐件覆蓋現有 R2 檔案。
-- **回滾：** 管理者可使用「回滾上次還原」將 D1 與活動 R2 prefix 一起切回上一版本。下一次成功還原會更新上一版本快照。上一版本資料不會自動刪除，請在確認新版本穩定後再制定清理政策。
-- **JSON 匯出／匯入：** 舊版相容功能保留；JSON 不含 PDF／MP3／MIDI 二進位檔，不是完整備份。
+- **完整備份：** 下載單一 `.tar`，包含 D1 應用資料表分頁，以及 R2 活動版本的全部物件原始 bytes、Object Key、HTTP Metadata 與 Custom Metadata。新格式 v2 對 D1 schema、每頁資料及每個 R2 物件分別計算 SHA-256，並把完整性清單寫入 TAR Manifest。
+- **覆蓋還原：** 選擇既有完整 TAR。系統先檢查 TAR 標頭、Manifest、SHA-256（v2）、D1 schema／欄位／分頁筆數、R2 物件大小，以及所有 D1 到 R2 的檔案引用；預檢不通過時不會修改正式資料。
+- **暫存與切換：** 還原先將 R2 bytes 寫入獨立 `__mb_generation/{restoreId}/` 前綴，並把 D1 rows 寫入影子表。提交前關閉寫入閘門、等待既有寫入排空，再以單一 D1 batch 切換正式資料與活動 R2 prefix。
+- **還原後驗證：** 切換後重新核對正式 D1 schema、各表筆數，以及 R2 的完整物件數、每個 Object Key 與大小。任何驗證失敗且尚未完成最終清理時，系統會自動切回還原前資料；不要求管理員手動回滾。
+- **覆蓋完成與續作：** D1／R2 全部通過後，系統清除 D1 暫存／舊快照，再分批刪除舊 R2 版本。清理以持久化標記記錄進度；若中途網路或 Worker 中斷，下一次備份或還原會先自動接續。成功後不保留使用者可管理的 Generation 歷史或回滾版本。
+- **舊備份相容：** v1 TAR 仍可匯入，但沒有逐項 SHA-256，只能執行 TAR 標頭、大小、資料分頁及引用檢查。新備份一律使用 v2。舊 JSON 匯出／匯入保留相容用途；JSON 不含 PDF／MP3／MIDI 二進位檔，不是完整備份。
 
-完整備份使用桌面 Chrome／Edge 的 File System Access API 串流寫入使用者選擇的檔案，不把整個 R2 Bucket 載入記憶體。D1 每頁只讀取 10 筆，避免單次查詢超過 Cloudflare D1 的 50 MB query-result 上限。大 R2 物件用 Multipart Upload；還原解析 TAR 時以 Blob slice 引用檔案區段，逐件／逐頁提交。
+備份使用桌面 Chrome／Edge 的 File System Access API 串流寫入使用者選擇的檔案，不把整個 R2 Bucket 載入記憶體。D1 每頁只讀取 10 筆，避免單次查詢超過 Cloudflare D1 的 50 MB query-result 上限。大 R2 物件使用 Multipart Upload；還原解析 TAR 時以 Blob slice 參照檔案區段，逐件／逐頁提交。
 
-暫存版本與舊版本都留在同一個專案 R2 Bucket，無需額外建立 Cloudflare D1 或 R2 資源，但還原期間會增加暫時性儲存用量；成功切換後，上一版本仍保留以供回滾。D1 的影子表與上一版快照也會佔用資料庫儲存空間。還原要求目前網站 D1 Schema 完全一致，不會自動建立新 schema 或執行 migrations。
+暫存版本位於既有 R2 Bucket，不需另建 D1 或 R2 資源，但還原期間會暫時增加接近一份備份的儲存用量。D1 schema 必須與備份完全相容；還原不會自動建立新 schema 或執行 migrations。舊資料只會在新版本完整驗證後清理，清理中斷則保留續作標記。
 
-TAR 檔本身未加密，內含私人曲譜、音源、封面與應用設定資料；請保存在私人磁碟，避免上傳到公開分享空間。Cloudflare Pages Secrets、密碼、API Token、R2 Access Key 等憑證不會匯出。開始還原前，請先確認已另存目前 Production 的完整備份，並暫停其他分頁的編輯／上傳操作。
+TAR 檔本身未加密，內含私人曲譜、音源、封面與應用設定資料；請保存在私人磁碟，避免上傳到公開分享空間。Cloudflare Pages Secrets、密碼、API Token、R2 Access Key 等憑證不會匯出。開始還原前，請先確認有一份可用的完整備份，並暫停其他分頁的編輯／上傳操作。
 
 ## 備份與資料維護
 
