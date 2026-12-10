@@ -109,7 +109,7 @@ export const onRequest: PagesFunction<Env> = async ({ request, env }) => {
       // Read the D1 metadata and active R2 generation pointer in one statement.
       // A restore cutover between two separate SELECTs could otherwise mix generations.
       const meta = await env.DB.prepare(
-        `SELECT files.*, COALESCE(json_extract(storage.value_json,'$.activePrefix'),'') AS active_prefix
+        `SELECT files.*, CASE WHEN storage.value_json IS NULL THEN '' WHEN json_valid(storage.value_json)=1 THEN CASE WHEN json_type(storage.value_json,'$.activePrefix')='text' THEN json_extract(storage.value_json,'$.activePrefix') ELSE '__INVALID_STORAGE_PREFIX__' END ELSE '__INVALID_STORAGE_PREFIX__' END AS active_prefix
          FROM score_files AS files
          LEFT JOIN app_state AS storage ON storage.state_key=?
          WHERE files.id=?`
