@@ -1,7 +1,7 @@
 "use strict";
 
 const CACHE_PREFIX = "manbanpai-pwa-";
-const CACHE_NAME = CACHE_PREFIX + "shell-v1";
+const CACHE_NAME = CACHE_PREFIX + "shell-v2";
 const APP_SHELL = ["/offline.html", "/manifest.webmanifest", "/pwa-icon.svg", "/pwa-icon-192.png", "/pwa-icon-512.png"];
 const NEVER_CACHE = [
   "/api/", "/media/", "/scores/", "/score-assets/",
