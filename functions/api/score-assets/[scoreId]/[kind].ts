@@ -1,3 +1,4 @@
+import { getActiveStoragePrefix, withStoragePrefix } from '../../../../_lib/storage'
 import { getSession, isGuestNameAllowed, type CloudEnv } from '../../../_lib/auth'
 interface Env extends CloudEnv {}
 type AssetKind = 'pdf'|'mp3'|'midi'
@@ -15,6 +16,8 @@ export const onRequest: PagesFunction<Env> = async ({ request, env, params }) =>
   if (!/^[A-Za-z0-9_-]{1,128}$/.test(scoreId) || !isAssetKind(kindText)) return json({error:'附件路徑格式不正確。'},400)
   const kind = kindText
   const objectKey = `score-assets/${scoreId}/${kind}`
+  const storagePrefix = await getActiveStoragePrefix(env.DB)
+  const physicalObjectKey = withStoragePrefix(storagePrefix,objectKey)
   const stateKey = `score-asset:${scoreId}`
   const session = await getSession(request, env)
   if (!session) return json({error:'請先登入才能存取曲譜附件。'},401)
@@ -39,7 +42,7 @@ export const onRequest: PagesFunction<Env> = async ({ request, env, params }) =>
       const defaultMime = kind === 'pdf' ? 'application/pdf' : kind === 'mp3' ? 'audio/mpeg' : 'audio/midi'
       const suppliedMime = (request.headers.get('Content-Type') || defaultMime).split(';')[0].slice(0,100)
       const mimeType = kind === 'pdf' ? 'application/pdf' : kind === 'mp3' ? 'audio/mpeg' : suppliedMime
-      await env.DATA.put(objectKey,bytes,{httpMetadata:{contentType:mimeType,cacheControl:'private, no-cache'},customMetadata:{fileName:name}})
+      await env.DATA.put(physicalObjectKey,bytes,{httpMetadata:{contentType:mimeType,cacheControl:'private, no-cache'},customMetadata:{fileName:name}})
       const metadata: AssetMetadata = {fileName:name,mimeType,sizeBytes:bytes.byteLength,uploadedAt:now()}
       index[kind] = metadata
       await env.DB.prepare('INSERT INTO app_state(state_key,value_json,updated_at) VALUES(?,?,?) ON CONFLICT(state_key) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at').bind(stateKey,JSON.stringify(index),now()).run()
@@ -47,7 +50,7 @@ export const onRequest: PagesFunction<Env> = async ({ request, env, params }) =>
     }
 
     if (method === 'DELETE') {
-      await env.DATA.delete(objectKey)
+      await env.DATA.delete(physicalObjectKey)
       delete index[kind]
       if (Object.keys(index).length) {
         await env.DB.prepare('UPDATE app_state SET value_json=?,updated_at=? WHERE state_key=?').bind(JSON.stringify(index),now(),stateKey).run()
@@ -60,7 +63,7 @@ export const onRequest: PagesFunction<Env> = async ({ request, env, params }) =>
     if (method === 'GET' || method === 'HEAD') {
       const metadata = index[kind]
       if (!metadata) return json({error:'找不到這份曲譜的附件。'},404)
-      const object = await env.DATA.get(objectKey,request.headers.has('Range') ? {range:request.headers} : undefined)
+      const object = await env.DATA.get(physicalObjectKey,request.headers.has('Range') ? {range:request.headers} : undefined)
       if (!object) return json({error:'雲端附件不存在。'},404)
       const headers = new Headers()
       object.writeHttpMetadata(headers)
