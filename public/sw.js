@@ -2,7 +2,7 @@
 
 const CACHE_PREFIX = "manbanpai-pwa-";
 const CACHE_NAME = CACHE_PREFIX + "shell-v1";
-const APP_SHELL = ["/offline.html", "/manifest.webmanifest", "/pwa-icon.svg"];
+const APP_SHELL = ["/offline.html", "/manifest.webmanifest", "/pwa-icon.svg", "/pwa-icon-192.png", "/pwa-icon-512.png"];
 const NEVER_CACHE = [
   "/api/", "/media/", "/scores/", "/score-assets/",
   "/shared-covers/", "/__mb_generation/"
@@ -36,7 +36,7 @@ function privatePath(pathname) {
 function cacheable(response) {
   if (!response || !response.ok || response.type !== "basic") return false;
   const control = response.headers.get("Cache-Control") || "";
-  return !/\\b(no-store|private)\\b/i.test(control) &&
+  return !/\b(no-store|private)\b/i.test(control) &&
     !response.headers.has("Set-Cookie");
 }
 

@@ -17,6 +17,9 @@
 
 登入態、D1 資料、私人樂譜、PDF、MP3、MIDI、封面及雲端 API 仍依照原有認證和雲端服務處理。離線時不能保證曲庫資料或媒體可讀取／播放，也不會把上述私人路徑複製到 Cache Storage。
 
+## 圖示
+Manifest 同時提供 192x192 與 512x512 PNG 圖示，另保留 SVG 向量圖示；iOS 主畫面圖示使用 192x192 PNG。
+
 ## 安裝
 - Android：Chrome → 網站選單 →「安裝應用程式」或「加入主畫面」。
 - iPhone / iPad：Safari 分享 →「加入主畫面」。
