@@ -787,7 +787,7 @@ export const onRequest:PagesFunction<Env> = async ({request,env}) => {
           if (control.activePrefix !== newPrefix || control.restoreId !== restoreId || control.rollbackPrefix === null) {
             return json({error:'目前正式版本與這次還原不符，拒絕清理舊資料。'},409)
           }
-          const schema = await getSchema(env.DB)
+          const schema = await getSchema(env)
           if (body.schemaSignature !== await schemaSignature(schema)) {
             return json({error:'正式 D1 Schema 與還原前驗證結果不同，拒絕清理舊資料。'},409)
           }
@@ -803,7 +803,7 @@ export const onRequest:PagesFunction<Env> = async ({request,env}) => {
           if (suppliedTables.size !== tables.length) return json({error:'D1 完整性摘要資料表數量不符。'},409)
           for (const table of tables) {
             const expected = suppliedTables.get(table.name)
-            const columns = await getTableColumns(env.DB,table.name)
+            const columns = await getTableColumns(env,table.name)
             if (!expected || expected.columns.join('|') !== columns.join('|')) {
               return json({error:'正式 D1 欄位驗證失敗：'+table.name+'。'},409)
             }
