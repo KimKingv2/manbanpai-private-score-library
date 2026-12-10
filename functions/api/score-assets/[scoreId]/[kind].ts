@@ -23,9 +23,9 @@ export const onRequest: PagesFunction<Env> = async ({ request, env, params }) =>
     artist: url.searchParams.get('artist') || '',
     type: url.searchParams.get('type') || '',
   }
-  const readableObjectKey = isScoreStorageContext(storageContext)
-    ? buildScoreAssetObjectKey(storageContext, kind)
-    : legacyObjectKey
+  const hasReadableStorageContext = isScoreStorageContext(storageContext)
+  const readableObjectKey = hasReadableStorageContext ? buildScoreAssetObjectKey(storageContext, kind) : legacyObjectKey
+  if (method === 'POST' && !hasReadableStorageContext) return json({error:'重新命名附件時缺少有效的曲目資訊。'},400)
   const stateKey = `score-asset:${scoreId}`
   const session = await getSession(request, env)
   if (!session) return json({error:'請先登入才能存取曲譜附件。'},401)
