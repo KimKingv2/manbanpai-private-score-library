@@ -1,3 +1,4 @@
+import { getActiveStoragePrefix, withStoragePrefix } from '../_lib/storage'
 import type { CloudEnv } from '../_lib/auth'
 interface Env extends CloudEnv {}
 export const onRequest: PagesFunction<Env> = async ({ request, env, params }) => {
@@ -6,7 +7,8 @@ export const onRequest: PagesFunction<Env> = async ({ request, env, params }) =>
   const key = rawPath.split('/').map(segment => decodeURIComponent(segment)).join('/')
   if (!key.startsWith('audio/') || key.includes('..') || key.includes('\\')) return new Response('Bad path', { status:400 })
   try {
-    const object = await env.DATA.get(key, request.headers.has('Range') ? { range: request.headers } : undefined)
+    const storagePrefix = await getActiveStoragePrefix(env.DB)
+    const object = await env.DATA.get(withStoragePrefix(storagePrefix,key), request.headers.has('Range') ? { range: request.headers } : undefined)
     if (!object) return new Response('Audio asset not found', { status:404 })
     const headers = new Headers()
     object.writeHttpMetadata(headers)
