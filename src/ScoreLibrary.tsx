@@ -1006,7 +1006,18 @@ export default function ScoreLibrary() {
       const nextAssets: Partial<Record<AssetKind, StoredAssetInfo>> = { ...(scoreAssetsMap[scoreId] ?? {}) }
       for (const kind of ['pdf','mp3','midi'] as const) {
         const file = pendingAssetFiles[kind]
-        if (file) nextAssets[kind] = await uploadScoreAsset(scoreId, kind, file, { title, artist, type:draft.type })
+        if (file) {
+          nextAssets[kind] = await uploadScoreAsset(scoreId, kind, file, { title, artist, type:draft.type })
+        } else if (currentAssets[kind]?.url) {
+          // Move existing cloud attachments server-side when the score's display name or type changes.
+          const params = new URLSearchParams({ title, artist, type:draft.type })
+          const response = await fetch(`/api/score-assets/${encodeURIComponent(scoreId)}/${kind}?${params.toString()}`, {
+            method:'POST', credentials:'same-origin',
+          })
+          const payload = await response.json().catch(() => ({})) as { error?:string; asset?:StoredAssetInfo }
+          if (!response.ok) throw new Error(payload.error || `重新命名 ${ASSET_KIND_CONFIG[kind].label}失敗（HTTP ${response.status}）。`)
+          if (payload.asset) nextAssets[kind] = payload.asset
+        }
       }
       if (pendingCoverFile) {
         const uploadedCover = await uploadSharedCover(pendingCoverFile)
