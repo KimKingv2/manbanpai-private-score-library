@@ -49,14 +49,15 @@ async function waitForApplicationWritesToDrain(env:Env,timeoutMs=10_000):Promise
 }
 
 function appStateExportFilter():string {
-  return "state_key NOT IN (?,?,?) AND substr(state_key,1,?) <> ? AND substr(state_key,1,?) <> ?"
+  return "state_key NOT IN (?,?) AND substr(state_key,1,?) <> ? AND substr(state_key,1,?) <> ? AND substr(state_key,1,?) <> ?"
 }
 
 function bindAppStateExportFilter(statement:D1PreparedStatement):D1PreparedStatement {
   return statement.bind(
-    RESTORE_CONTROL_KEY,RESTORE_WRITE_GATE_KEY,RESTORE_MULTIPART_PREFIX,
+    RESTORE_CONTROL_KEY,RESTORE_WRITE_GATE_KEY,
     RESTORE_WRITE_LEASE_PREFIX.length,RESTORE_WRITE_LEASE_PREFIX,
-    RESTORE_CLEANUP_PREFIX.length,RESTORE_CLEANUP_PREFIX
+    RESTORE_CLEANUP_PREFIX.length,RESTORE_CLEANUP_PREFIX,
+    RESTORE_MULTIPART_PREFIX.length,RESTORE_MULTIPART_PREFIX
   )
 }
 
@@ -194,7 +195,7 @@ export const onRequest:PagesFunction<Env> = async ({request,env}) => {
       const quoted = quoteIdentifier(tableName)
       const statement = tableName === 'app_state'
         ? env.DB.prepare('SELECT * FROM '+quoted+' WHERE '+appStateExportFilter()+' ORDER BY rowid LIMIT ? OFFSET ?')
-          .bind(RESTORE_CONTROL_KEY,RESTORE_WRITE_GATE_KEY,RESTORE_MULTIPART_PREFIX,RESTORE_WRITE_LEASE_PREFIX.length,RESTORE_WRITE_LEASE_PREFIX,RESTORE_CLEANUP_PREFIX.length,RESTORE_CLEANUP_PREFIX,limit,offset)
+          .bind(RESTORE_CONTROL_KEY,RESTORE_WRITE_GATE_KEY,RESTORE_WRITE_LEASE_PREFIX.length,RESTORE_WRITE_LEASE_PREFIX,RESTORE_CLEANUP_PREFIX.length,RESTORE_CLEANUP_PREFIX,RESTORE_MULTIPART_PREFIX.length,RESTORE_MULTIPART_PREFIX,limit,offset)
         : env.DB.prepare('SELECT * FROM '+quoted+' ORDER BY rowid LIMIT ? OFFSET ?').bind(limit,offset)
       const result = await statement.all<Record<string,unknown>>()
       return json({rows:result.results || []})
@@ -206,7 +207,7 @@ export const onRequest:PagesFunction<Env> = async ({request,env}) => {
         let statement = env.DB.prepare('SELECT COUNT(*) AS count FROM '+quoteIdentifier(table.name))
         if (table.name === 'app_state') {
           statement = env.DB.prepare('SELECT COUNT(*) AS count FROM app_state WHERE '+appStateExportFilter())
-            .bind(RESTORE_CONTROL_KEY,RESTORE_WRITE_GATE_KEY,RESTORE_MULTIPART_PREFIX,RESTORE_WRITE_LEASE_PREFIX.length,RESTORE_WRITE_LEASE_PREFIX,RESTORE_CLEANUP_PREFIX.length,RESTORE_CLEANUP_PREFIX)
+            .bind(RESTORE_CONTROL_KEY,RESTORE_WRITE_GATE_KEY,RESTORE_WRITE_LEASE_PREFIX.length,RESTORE_WRITE_LEASE_PREFIX,RESTORE_CLEANUP_PREFIX.length,RESTORE_CLEANUP_PREFIX,RESTORE_MULTIPART_PREFIX.length,RESTORE_MULTIPART_PREFIX)
         }
         const result = await statement.first<{count:number}>()
         tables.push({name:table.name,count:Number(result?.count) || 0})
@@ -537,10 +538,10 @@ export const onRequest:PagesFunction<Env> = async ({request,env}) => {
           if (table.name === 'app_state') {
             statements.push(env.DB.prepare(
               'CREATE TABLE '+quoteIdentifier(table.previousName)+' AS SELECT * FROM app_state WHERE '+appStateExportFilter()
-            ).bind(RESTORE_CONTROL_KEY,RESTORE_WRITE_GATE_KEY,RESTORE_MULTIPART_PREFIX,RESTORE_WRITE_LEASE_PREFIX.length,RESTORE_WRITE_LEASE_PREFIX,RESTORE_CLEANUP_PREFIX.length,RESTORE_CLEANUP_PREFIX))
+            ).bind(RESTORE_CONTROL_KEY,RESTORE_WRITE_GATE_KEY,RESTORE_WRITE_LEASE_PREFIX.length,RESTORE_WRITE_LEASE_PREFIX,RESTORE_CLEANUP_PREFIX.length,RESTORE_CLEANUP_PREFIX,RESTORE_MULTIPART_PREFIX.length,RESTORE_MULTIPART_PREFIX))
             statements.push(env.DB.prepare(
               'DELETE FROM app_state WHERE '+appStateExportFilter()
-            ).bind(RESTORE_CONTROL_KEY,RESTORE_WRITE_GATE_KEY,RESTORE_MULTIPART_PREFIX,RESTORE_WRITE_LEASE_PREFIX.length,RESTORE_WRITE_LEASE_PREFIX,RESTORE_CLEANUP_PREFIX.length,RESTORE_CLEANUP_PREFIX))
+            ).bind(RESTORE_CONTROL_KEY,RESTORE_WRITE_GATE_KEY,RESTORE_WRITE_LEASE_PREFIX.length,RESTORE_WRITE_LEASE_PREFIX,RESTORE_CLEANUP_PREFIX.length,RESTORE_CLEANUP_PREFIX,RESTORE_MULTIPART_PREFIX.length,RESTORE_MULTIPART_PREFIX))
           } else {
             statements.push(env.DB.prepare('CREATE TABLE '+quoteIdentifier(table.previousName)+' AS SELECT * FROM '+quoteIdentifier(table.name)))
             statements.push(env.DB.prepare('DELETE FROM '+quoteIdentifier(table.name)))
@@ -592,7 +593,7 @@ export const onRequest:PagesFunction<Env> = async ({request,env}) => {
           if (table.name === 'app_state') {
             statements.push(env.DB.prepare(
               'DELETE FROM app_state WHERE '+appStateExportFilter()
-            ).bind(RESTORE_CONTROL_KEY,RESTORE_WRITE_GATE_KEY,RESTORE_MULTIPART_PREFIX,RESTORE_WRITE_LEASE_PREFIX.length,RESTORE_WRITE_LEASE_PREFIX,RESTORE_CLEANUP_PREFIX.length,RESTORE_CLEANUP_PREFIX))
+            ).bind(RESTORE_CONTROL_KEY,RESTORE_WRITE_GATE_KEY,RESTORE_WRITE_LEASE_PREFIX.length,RESTORE_WRITE_LEASE_PREFIX,RESTORE_CLEANUP_PREFIX.length,RESTORE_CLEANUP_PREFIX,RESTORE_MULTIPART_PREFIX.length,RESTORE_MULTIPART_PREFIX))
           } else {
             statements.push(env.DB.prepare('DELETE FROM '+quoteIdentifier(table.name)))
           }
