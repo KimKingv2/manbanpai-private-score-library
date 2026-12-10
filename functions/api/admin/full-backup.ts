@@ -1,4 +1,13 @@
 import { getSession, type CloudEnv } from '../../_lib/auth'
+import {
+  getRestoreControl,
+  isRestoreId,
+  restorePreviousTableName,
+  restoreStageTableName,
+  stagingStoragePrefix,
+  RESTORE_CONTROL_KEY,
+  RESTORE_OBJECT_ROOT
+} from '../../_lib/storage'
 
 interface Env extends CloudEnv {}
 type SchemaRow = { type:string; name:string; tbl_name:string; sql:string | null }
@@ -15,15 +24,20 @@ const json = (body:unknown,status=200) => new Response(JSON.stringify(body),{
 })
 const quoteIdentifier = (value:string) => '"' + value.replace(/"/g,'""') + '"'
 const isObjectKey = (value:unknown): value is string =>
-  typeof value === 'string' && value.length > 0 && value.length <= 1024 && !value.includes('\u0000')
+  typeof value === 'string' && value.length > 0 && value.length <= 900 && !value.includes('\u0000')
+const isTableName = (value:unknown): value is string =>
+  typeof value === 'string' && /^[A-Za-z_][A-Za-z0-9_]{0,62}$/.test(value)
+const APP_PAGE_SIZE = 10
 
 async function getSchema(env:Env):Promise<SchemaRow[]> {
   const result = await env.DB.prepare(
     "SELECT type,name,tbl_name,sql FROM sqlite_master WHERE type IN ('table','index','trigger') AND name NOT LIKE 'sqlite_%' AND name <> '_cf_KV' ORDER BY type,name"
   ).all<SchemaRow>()
-  return (result.results || []).map(row => ({
-    type:String(row.type),name:String(row.name),tbl_name:String(row.tbl_name),sql:row.sql === null ? null : String(row.sql)
-  }))
+  return (result.results || [])
+    .filter(row=>!String(row.name).startsWith('__mb_restore_'))
+    .map(row => ({
+      type:String(row.type),name:String(row.name),tbl_name:String(row.tbl_name),sql:row.sql === null ? null : String(row.sql)
+    }))
 }
 async function schemaSignature(schema:SchemaRow[]):Promise<string> {
   const bytes = new TextEncoder().encode(JSON.stringify(schema))
@@ -52,10 +66,10 @@ function parseMetadata(value:string | null):{httpMetadata:Record<string,unknown>
     throw new Error('備份中的 R2 Metadata 格式不正確。')
   }
 }
-function r2ObjectMetadata(object:R2Object):Record<string,unknown> {
+function r2ObjectMetadata(object:R2Object,key=object.key):Record<string,unknown> {
   const http = object.httpMetadata || {}
   return {
-    key:object.key,size:object.size,etag:object.etag,uploaded:object.uploaded?.toISOString?.() || null,
+    key,size:object.size,etag:object.etag,uploaded:object.uploaded?.toISOString?.() || null,
     httpMetadata:{
       contentType:http.contentType,contentLanguage:http.contentLanguage,contentDisposition:http.contentDisposition,
       contentEncoding:http.contentEncoding,cacheControl:http.cacheControl,
@@ -63,6 +77,37 @@ function r2ObjectMetadata(object:R2Object):Record<string,unknown> {
     },
     customMetadata:object.customMetadata || {}
   }
+}
+function activePrefixIsValid(prefix:string):boolean {
+  return !prefix || /^__mb_generation\/[a-f0-9]{32}\/$/.test(prefix)
+}
+function activeObjectKey(prefix:string,key:string):string {
+  return prefix + key
+}
+async function applicationTables(env:Env) {
+  return getSchema(env).then(schema=>schema.filter(item=>item.type === 'table' && item.name !== 'd1_migrations'))
+}
+async function getTableColumns(env:Env,tableName:string):Promise<string[]> {
+  const result = await env.DB.prepare('PRAGMA table_info('+quoteIdentifier(tableName)+')').all<{name:string}>()
+  return (result.results || []).map(column=>String(column.name))
+}
+function validateRows(rows:unknown,columns:string[],tableName:string):Array<Record<string,unknown>> {
+  if (!Array.isArray(rows) || rows.length > 50) throw new Error('每次最多還原 50 筆資料列。')
+  return rows.map(row=>{
+    if (!row || typeof row !== 'object' || Array.isArray(row)) throw new Error('備份資料列格式不正確。')
+    const keys = Object.keys(row).sort()
+    const expected = [...columns].sort()
+    if (keys.length !== expected.length || keys.some((key,index)=>key !== expected[index])) {
+      throw new Error('資料表 '+tableName+' 的欄位與目前 Schema 不符。')
+    }
+    return row as Record<string,unknown>
+  })
+}
+function stageTableExists(schema:SchemaRow[],tableName:string):boolean {
+  return schema.some(item=>item.type === 'table' && item.name === tableName)
+}
+function isInternalObjectKey(key:string):boolean {
+  return key.startsWith(RESTORE_OBJECT_ROOT)
 }
 
 export const onRequest:PagesFunction<Env> = async ({request,env}) => {
@@ -79,66 +124,81 @@ export const onRequest:PagesFunction<Env> = async ({request,env}) => {
       const schema = await getSchema(env)
       const tables = []
       for (const table of schema.filter(item=>item.type === 'table' && item.name !== 'd1_migrations')) {
-        if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(table.name)) throw new Error('資料表名稱包含不支援的字元。')
-        const quoted = quoteIdentifier(table.name)
-        const columnResult = await env.DB.prepare('PRAGMA table_info('+quoted+')').all<{name:string}>()
-        const columns = (columnResult.results || []).map(column=>String(column.name))
-        const countResult = await env.DB.prepare('SELECT COUNT(*) AS count FROM '+quoted).first<{count:number}>()
+        if (!isTableName(table.name)) throw new Error('資料表名稱包含不支援的字元。')
+        const columns = await getTableColumns(env,table.name)
+        let countSql = 'SELECT COUNT(*) AS count FROM '+quoteIdentifier(table.name)
+        let countStatement = env.DB.prepare(countSql)
+        if (table.name === 'app_state') {
+          countSql += ' WHERE state_key <> ?'
+          countStatement = env.DB.prepare(countSql).bind(RESTORE_CONTROL_KEY)
+        }
+        const countResult = await countStatement.first<{count:number}>()
         const rowCount = Number(countResult?.count) || 0
-        tables.push({name:table.name,columns,rowCount,pageCount:Math.ceil(rowCount/10)})
+        tables.push({name:table.name,columns,rowCount,pageCount:Math.ceil(rowCount/APP_PAGE_SIZE)})
       }
-      return json({schemaSignature:await schemaSignature(schema),schema,tables,pageSize:10})
+      return json({schemaSignature:await schemaSignature(schema),schema,tables,pageSize:APP_PAGE_SIZE})
     }
 
     if (method === 'GET' && action === 'database-table') {
       const tableName = url.searchParams.get('table') || ''
       const offset = Number(url.searchParams.get('offset') || 0)
-      const limit = Number(url.searchParams.get('limit') || 10)
-      if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(tableName) ||
-          !Number.isSafeInteger(offset) || offset < 0 || limit !== 10) {
+      const limit = Number(url.searchParams.get('limit') || APP_PAGE_SIZE)
+      if (!isTableName(tableName) || !Number.isSafeInteger(offset) || offset < 0 || limit !== APP_PAGE_SIZE) {
         return json({error:'D1 分頁讀取參數不正確。'},400)
       }
       if (tableName === 'd1_migrations') return json({error:'不匯出 Wrangler 管理的 Migration 歷史。'},403)
       const schema = await getSchema(env)
       if (!schema.some(item=>item.type === 'table' && item.name === tableName)) return json({error:'找不到備份資料表。'},404)
       const quoted = quoteIdentifier(tableName)
-      const result = await env.DB.prepare('SELECT * FROM '+quoted+' ORDER BY rowid LIMIT ? OFFSET ?')
-        .bind(limit,offset).all<Record<string,unknown>>()
+      const where = tableName === 'app_state' ? ' WHERE state_key <> ?' : ''
+      const statement = tableName === 'app_state'
+        ? env.DB.prepare('SELECT * FROM '+quoted+where+' ORDER BY rowid LIMIT ? OFFSET ?').bind(RESTORE_CONTROL_KEY,limit,offset)
+        : env.DB.prepare('SELECT * FROM '+quoted+' ORDER BY rowid LIMIT ? OFFSET ?').bind(limit,offset)
+      const result = await statement.all<Record<string,unknown>>()
       return json({rows:result.results || []})
     }
 
     if (method === 'GET' && action === 'database-counts') {
-      const schema = await getSchema(env)
       const tables = []
-      for (const table of schema.filter(item=>item.type === 'table' && item.name !== 'd1_migrations')) {
-        const result = await env.DB.prepare(`SELECT COUNT(*) AS count FROM ${quoteIdentifier(table.name)}`).first<{count:number}>()
+      for (const table of await applicationTables(env)) {
+        let statement = env.DB.prepare('SELECT COUNT(*) AS count FROM '+quoteIdentifier(table.name))
+        if (table.name === 'app_state') {
+          statement = env.DB.prepare('SELECT COUNT(*) AS count FROM app_state WHERE state_key <> ?').bind(RESTORE_CONTROL_KEY)
+        }
+        const result = await statement.first<{count:number}>()
         tables.push({name:table.name,count:Number(result?.count) || 0})
       }
       return json({tables})
     }
 
     if (method === 'GET' && action === 'objects') {
+      const control = await getRestoreControl(env.DB)
+      if (!activePrefixIsValid(control.activePrefix)) return json({error:'目前 R2 儲存版本指標不正確，已停止讀取。'},500)
       const cursor = url.searchParams.get('cursor') || undefined
       const result = await env.DATA.list({
         limit:500,
+        prefix:control.activePrefix || undefined,
         ...(cursor ? {cursor}:{}),
         include:['httpMetadata','customMetadata']
       })
-      return json({
-        objects:(result.objects || []).map(r2ObjectMetadata),
-        truncated:result.truncated,
-        cursor:result.truncated ? result.cursor : null
-      })
+      const objects = (result.objects || [])
+        .filter(object=>control.activePrefix || !isInternalObjectKey(object.key))
+        .map(object=>{
+          const logicalKey = control.activePrefix ? object.key.slice(control.activePrefix.length) : object.key
+          return r2ObjectMetadata(object,logicalKey)
+        })
+      return json({objects,truncated:result.truncated,cursor:result.truncated ? result.cursor : null})
     }
 
     if ((method === 'GET' || method === 'HEAD') && action === 'object') {
       const key = url.searchParams.get('key')
       if (!isObjectKey(key)) return json({error:'R2 Object Key 不正確。'},400)
-      const object = await env.DATA.get(key)
+      const control = await getRestoreControl(env.DB)
+      if (!activePrefixIsValid(control.activePrefix)) return json({error:'目前 R2 儲存版本指標不正確。'},500)
+      const object = await env.DATA.get(activeObjectKey(control.activePrefix,key))
       if (!object) return json({error:'備份所需的 R2 物件不存在：'+key},404)
       const headers = new Headers()
       // Do not forward Content-Encoding here: Fetch could transparently decode it.
-      // The archive must contain the exact R2 object bytes; HTTP metadata travels in the manifest.
       headers.set('ETag',object.httpEtag)
       headers.set('Content-Length',String(object.size))
       headers.set('Cache-Control','no-store')
@@ -146,121 +206,256 @@ export const onRequest:PagesFunction<Env> = async ({request,env}) => {
       return new Response(method === 'HEAD' ? null : object.body,{status:200,headers})
     }
 
-    if (method === 'PUT' && action === 'restore-object') {
+    if (method === 'GET' && action === 'restore-state') {
+      const control = await getRestoreControl(env.DB)
+      const schema = await getSchema(env)
+      const previousTables = schema.filter(item=>item.type === 'table').map(item=>item.name)
+      const rollbackTablesReady = (await applicationTables(env)).every(table=>previousTables.includes(restorePreviousTableName(table.name)))
+      return json({
+        activeGeneration:!!control.activePrefix,
+        activeRestoreId:control.restoreId || null,
+        rollbackAvailable:!!control.rollbackPrefix && rollbackTablesReady,
+        committedAt:control.committedAt || null,
+        rolledBackAt:control.rolledBackAt || null
+      })
+    }
+
+    if (method === 'POST' && action === 'restore-stage-init') {
+      const body = await request.json() as {restoreId?:unknown;schemaSignature?:unknown}
+      if (!isRestoreId(body.restoreId)) return json({error:'還原工作識別碼不正確。'},400)
+      const schema = await getSchema(env)
+      if (body.schemaSignature !== await schemaSignature(schema)) {
+        return json({error:'備份與目前網站 D1 Schema 不相容，尚未建立暫存資料。'},409)
+      }
+      const statements:D1PreparedStatement[] = []
+      const tables = schema.filter(item=>item.type === 'table' && item.name !== 'd1_migrations')
+      for (const table of tables) {
+        if (!isTableName(table.name)) throw new Error('資料表名稱包含不支援的字元。')
+        const stageName = restoreStageTableName(body.restoreId,table.name)
+        statements.push(env.DB.prepare('DROP TABLE IF EXISTS '+quoteIdentifier(stageName)))
+        statements.push(env.DB.prepare('CREATE TABLE '+quoteIdentifier(stageName)+' AS SELECT * FROM '+quoteIdentifier(table.name)+' WHERE 0'))
+      }
+      if (statements.length) await env.DB.batch(statements)
+      return json({ok:true,restoreId:body.restoreId,tables:tables.map(table=>table.name)})
+    }
+
+    if (method === 'PUT' && action === 'restore-stage-database-table') {
+      const restoreId = url.searchParams.get('restoreId')
+      const tableName = url.searchParams.get('table') || ''
+      if (!isRestoreId(restoreId) || !isTableName(tableName) || tableName === 'd1_migrations') {
+        return json({error:'D1 暫存分頁參數不正確。'},400)
+      }
+      const schema = await getSchema(env)
+      if (!schema.some(item=>item.type === 'table' && item.name === tableName)) return json({error:'備份中的資料表不存在於目前 Schema。'},409)
+      const stageName = restoreStageTableName(restoreId,tableName)
+      if (!stageTableExists(schema,stageName)) return json({error:'尚未初始化這次還原的 D1 暫存資料表。'},409)
+      const columns = await getTableColumns(env,tableName)
+      const body = await request.json() as {rows?:unknown}
+      const rows = validateRows(body.rows,columns,tableName)
+      const quotedColumns = columns.map(quoteIdentifier).join(',')
+      const placeholders = columns.map(()=>'?').join(',')
+      const insertSql = 'INSERT INTO '+quoteIdentifier(stageName)+' ('+quotedColumns+') VALUES ('+placeholders+')'
+      const statements = rows.map(row=>env.DB.prepare(insertSql).bind(...columns.map(column=>(row[column] ?? null))))
+      if (statements.length) await env.DB.batch(statements)
+      return json({ok:true,inserted:statements.length})
+    }
+
+    if ((method === 'PUT' || method === 'HEAD') && action === 'restore-stage-object') {
+      const restoreId = url.searchParams.get('restoreId')
       const key = url.searchParams.get('key')
-      if (!isObjectKey(key)) return json({error:'R2 Object Key 不正確。'},400)
+      if (!isRestoreId(restoreId) || !isObjectKey(key)) return json({error:'R2 暫存物件參數不正確。'},400)
+      const physicalKey = stagingStoragePrefix(restoreId) + key
+      if (physicalKey.length > 1024) return json({error:'加上暫存前綴後的 R2 Object Key 超過限制。'},400)
+      if (method === 'HEAD') {
+        const object = await env.DATA.head(physicalKey)
+        if (!object) return json({error:'暫存 R2 物件不存在：'+key},404)
+        return new Response(null,{status:200,headers:{'Content-Length':String(object.size),'ETag':object.httpEtag,'Cache-Control':'no-store'}})
+      }
       const declaredSize = Number(request.headers.get('Content-Length') || 0)
       if (declaredSize > 32*1024*1024) return json({error:'此物件請改用分塊還原。'},413)
       const {httpMetadata,customMetadata} = parseMetadata(request.headers.get('X-Backup-Metadata'))
       const bytes = await request.arrayBuffer()
       if (bytes.byteLength > 32*1024*1024) return json({error:'單次還原物件超過 32 MB。'},413)
-      const saved = await env.DATA.put(key,bytes,{
-        httpMetadata: httpMetadata as R2HTTPMetadata,
+      const saved = await env.DATA.put(physicalKey,bytes,{
+        httpMetadata:httpMetadata as R2HTTPMetadata,
         customMetadata
       })
-      return json({ok:true,key:saved.key,size:saved.size})
+      return json({ok:true,key, size:saved.size})
     }
 
-    if (method === 'POST' && action === 'restore-multipart-start') {
-      const body = await request.json() as {key?:unknown;metadata?:string}
-      if (!isObjectKey(body.key)) return json({error:'R2 Object Key 不正確。'},400)
+    if (method === 'POST' && action === 'restore-stage-multipart-start') {
+      const body = await request.json() as {restoreId?:unknown;key?:unknown;metadata?:string}
+      if (!isRestoreId(body.restoreId) || !isObjectKey(body.key)) return json({error:'R2 Multipart 暫存參數不正確。'},400)
+      const physicalKey = stagingStoragePrefix(body.restoreId) + body.key
+      if (physicalKey.length > 1024) return json({error:'加上暫存前綴後的 R2 Object Key 超過限制。'},400)
       const {httpMetadata,customMetadata} = parseMetadata(typeof body.metadata === 'string' ? body.metadata : null)
-      const upload = await env.DATA.createMultipartUpload(body.key,{
-        httpMetadata: httpMetadata as R2HTTPMetadata,
+      const upload = await env.DATA.createMultipartUpload(physicalKey,{
+        httpMetadata:httpMetadata as R2HTTPMetadata,
         customMetadata
       })
-      return json({ok:true,key:upload.key,uploadId:upload.uploadId})
+      return json({ok:true,key:body.key,uploadId:upload.uploadId})
     }
 
-    if (method === 'PUT' && action === 'restore-multipart-part') {
+    if (method === 'PUT' && action === 'restore-stage-multipart-part') {
+      const restoreId = url.searchParams.get('restoreId')
       const key = url.searchParams.get('key')
       const uploadId = url.searchParams.get('uploadId') || ''
       const partNumber = Number(url.searchParams.get('partNumber') || 0)
-      if (!isObjectKey(key) || !uploadId || !Number.isInteger(partNumber) || partNumber < 1 || partNumber > 10000) {
+      if (!isRestoreId(restoreId) || !isObjectKey(key) || !uploadId || !Number.isInteger(partNumber) || partNumber < 1 || partNumber > 10000) {
         return json({error:'Multipart 分塊參數不正確。'},400)
       }
       const declaredSize = Number(request.headers.get('Content-Length') || 0)
       if (declaredSize > 9*1024*1024) return json({error:'單一分塊不能超過 9 MB。'},413)
       const bytes = await request.arrayBuffer()
       if (!bytes.byteLength || bytes.byteLength > 9*1024*1024) return json({error:'分塊內容為空或超過 9 MB。'},400)
-      const upload = env.DATA.resumeMultipartUpload(key,uploadId)
+      const upload = env.DATA.resumeMultipartUpload(stagingStoragePrefix(restoreId)+key,uploadId)
       const part = await upload.uploadPart(partNumber,bytes)
       return json({ok:true,part:{partNumber:part.partNumber,etag:part.etag}})
     }
 
-    if (method === 'POST' && action === 'restore-multipart-complete') {
-      const body = await request.json() as {key?:unknown;uploadId?:unknown;parts?:unknown}
-      if (!isObjectKey(body.key) || typeof body.uploadId !== 'string' || !body.uploadId ||
+    if (method === 'POST' && action === 'restore-stage-multipart-complete') {
+      const body = await request.json() as {restoreId?:unknown;key?:unknown;uploadId?:unknown;parts?:unknown}
+      if (!isRestoreId(body.restoreId) || !isObjectKey(body.key) || typeof body.uploadId !== 'string' || !body.uploadId ||
           !Array.isArray(body.parts) || body.parts.length < 1 || body.parts.length > 10000) {
         return json({error:'Multipart 完成參數不正確。'},400)
       }
-      const parts = body.parts.map((part:any)=>({
-        partNumber:Number(part?.partNumber),etag:String(part?.etag || '')
-      }))
+      const parts = body.parts.map((part:any)=>({partNumber:Number(part?.partNumber),etag:String(part?.etag || '')}))
       if (parts.some(part=>!Number.isInteger(part.partNumber) || part.partNumber < 1 || part.partNumber > 10000 || !part.etag)) {
         return json({error:'Multipart Part ETag 不正確。'},400)
       }
-      const upload = env.DATA.resumeMultipartUpload(body.key,body.uploadId)
+      const upload = env.DATA.resumeMultipartUpload(stagingStoragePrefix(body.restoreId)+body.key,body.uploadId)
       const object = await upload.complete(parts)
-      return json({ok:true,key:object.key,size:object.size})
+      return json({ok:true,key:body.key,size:object.size})
     }
 
-    if (method === 'POST' && action === 'restore-multipart-abort') {
-      const body = await request.json() as {key?:unknown;uploadId?:unknown}
-      if (!isObjectKey(body.key) || typeof body.uploadId !== 'string' || !body.uploadId) {
+    if (method === 'POST' && action === 'restore-stage-multipart-abort') {
+      const body = await request.json() as {restoreId?:unknown;key?:unknown;uploadId?:unknown}
+      if (!isRestoreId(body.restoreId) || !isObjectKey(body.key) || typeof body.uploadId !== 'string' || !body.uploadId) {
         return json({error:'Multipart 取消參數不正確。'},400)
       }
-      await env.DATA.resumeMultipartUpload(body.key,body.uploadId).abort()
+      await env.DATA.resumeMultipartUpload(stagingStoragePrefix(body.restoreId)+body.key,body.uploadId).abort()
       return json({ok:true})
     }
 
-    if (method === 'POST' && action === 'restore-database-reset') {
-      const body = await request.json() as {schemaSignature?:unknown}
+    if (method === 'GET' && action === 'restore-stage-status') {
+      const restoreId = url.searchParams.get('restoreId')
+      if (!isRestoreId(restoreId)) return json({error:'還原工作識別碼不正確。'},400)
       const schema = await getSchema(env)
-      const currentSignature = await schemaSignature(schema)
-      if (body.schemaSignature !== currentSignature) {
-        return json({error:'備份與目前網站的 D1 Schema 版本不相容，已停止還原。'},409)
+      const tables = []
+      for (const table of schema.filter(item=>item.type === 'table' && item.name !== 'd1_migrations')) {
+        const stageName = restoreStageTableName(restoreId,table.name)
+        if (!stageTableExists(schema,stageName)) return json({error:'D1 暫存資料表缺失：'+table.name},409)
+        const count = await env.DB.prepare('SELECT COUNT(*) AS count FROM '+quoteIdentifier(stageName)).first<{count:number}>()
+        tables.push({name:table.name,count:Number(count?.count)||0,columns:await getTableColumns(env,table.name)})
+      }
+      return json({tables})
+    }
+
+    if (method === 'POST' && action === 'restore-stage-commit') {
+      const body = await request.json() as {
+        restoreId?:unknown
+        schemaSignature?:unknown
+        tables?:Array<{name?:unknown;columns?:unknown;rowCount?:unknown}>
+      }
+      if (!isRestoreId(body.restoreId) || !Array.isArray(body.tables)) return json({error:'D1 暫存提交參數不正確。'},400)
+      const schema = await getSchema(env)
+      const signature = await schemaSignature(schema)
+      if (body.schemaSignature !== signature) return json({error:'目前 D1 Schema 已變更，停止切換。'},409)
+      const control = await getRestoreControl(env.DB)
+      const newPrefix = stagingStoragePrefix(body.restoreId)
+      if (control.activePrefix === newPrefix && control.restoreId === body.restoreId) {
+        return json({ok:true,alreadyCommitted:true,rollbackAvailable:true})
       }
       const tables = schema.filter(item=>item.type === 'table' && item.name !== 'd1_migrations')
-      const statements = tables.map(table=>env.DB.prepare(`DELETE FROM ${quoteIdentifier(table.name)}`))
-      if (statements.length) await env.DB.batch(statements)
-      return json({ok:true,tables:tables.map(table=>table.name)})
-    }
-
-    if (method === 'PUT' && action === 'restore-database-table') {
-      const tableName = url.searchParams.get('table') || ''
-      if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(tableName)) return json({error:'資料表名稱不正確。'},400)
-      const body = await request.json() as {rows?:unknown}
-      if (!Array.isArray(body.rows) || body.rows.length > 50) return json({error:'每次最多還原 50 筆資料列。'},400)
-      const schema = await getSchema(env)
-      if (tableName === 'd1_migrations' || !schema.some(item=>item.type === 'table' && item.name === tableName)) return json({error:'備份中的資料表不存在於目前可還原的應用 Schema。'},409)
-      const columnResult = await env.DB.prepare(`PRAGMA table_info(${quoteIdentifier(tableName)})`).all<{name:string}>()
-      const columns = (columnResult.results || []).map(column=>String(column.name))
-      if (!columns.length) return json({error:'無法讀取資料表欄位。'},500)
-      const quotedColumns = columns.map(quoteIdentifier).join(',')
-      const placeholders = columns.map(()=>'?').join(',')
-      const insertSql = `INSERT INTO ${quoteIdentifier(tableName)} (${quotedColumns}) VALUES (${placeholders})`
-      const statements = (body.rows as Array<Record<string,unknown>>).map(row=>{
-        if (!row || typeof row !== 'object' || Array.isArray(row)) throw new Error('備份資料列格式不正確。')
-        const keys = Object.keys(row).sort()
-        const expected = [...columns].sort()
-        if (keys.length !== expected.length || keys.some((key,index)=>key !== expected[index])) {
-          throw new Error(`資料表 ${tableName} 的欄位與目前 Schema 不符。`)
+      const supplied = new Map<string,{columns:string[];rowCount:number}>()
+      for (const raw of body.tables) {
+        if (!isTableName(raw.name) || !Array.isArray(raw.columns) || !raw.columns.every(column=>typeof column==='string') ||
+            !Number.isSafeInteger(raw.rowCount) || Number(raw.rowCount)<0 || supplied.has(raw.name)) {
+          return json({error:'備份資料表摘要不正確。'},400)
         }
-        return env.DB.prepare(insertSql).bind(...columns.map(column=>(row as Record<string,unknown>)[column] ?? null))
-      })
-      if (statements.length) await env.DB.batch(statements)
-      return json({ok:true,inserted:statements.length})
+        supplied.set(raw.name,{columns:raw.columns as string[],rowCount:Number(raw.rowCount)})
+      }
+      if (supplied.size !== tables.length) return json({error:'備份資料表數量與目前 Schema 不符。'},409)
+      const statements:D1PreparedStatement[] = []
+      for (const table of tables) {
+        const expected = supplied.get(table.name)
+        const columns = await getTableColumns(env,table.name)
+        if (!expected || expected.columns.join('|') !== columns.join('|')) {
+          return json({error:'備份資料表欄位與目前 Schema 不符：'+table.name},409)
+        }
+        const stageName = restoreStageTableName(body.restoreId,table.name)
+        if (!stageTableExists(schema,stageName)) return json({error:'D1 暫存資料表缺失：'+table.name},409)
+        const count = await env.DB.prepare('SELECT COUNT(*) AS count FROM '+quoteIdentifier(stageName)).first<{count:number}>()
+        if ((Number(count?.count)||0) !== expected.rowCount) return json({error:'D1 暫存資料列數不符：'+table.name},409)
+
+        const previousName = restorePreviousTableName(table.name)
+        statements.push(env.DB.prepare('DROP TABLE IF EXISTS '+quoteIdentifier(previousName)))
+        statements.push(env.DB.prepare('CREATE TABLE '+quoteIdentifier(previousName)+' AS SELECT * FROM '+quoteIdentifier(table.name)))
+        statements.push(env.DB.prepare('DELETE FROM '+quoteIdentifier(table.name)))
+        statements.push(env.DB.prepare(
+          'INSERT INTO '+quoteIdentifier(table.name)+' ('+columns.map(quoteIdentifier).join(',')+') SELECT '+columns.map(quoteIdentifier).join(',')+' FROM '+quoteIdentifier(stageName)
+        ))
+      }
+      const nextControl = {
+        activePrefix:newPrefix,
+        rollbackPrefix:control.activePrefix,
+        restoreId:body.restoreId,
+        committedAt:new Date().toISOString()
+      }
+      statements.push(env.DB.prepare(
+        'INSERT INTO app_state(state_key,value_json,updated_at) VALUES(?,?,?) ON CONFLICT(state_key) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at'
+      ).bind(RESTORE_CONTROL_KEY,JSON.stringify(nextControl),Date.now()))
+      await env.DB.batch(statements)
+      return json({ok:true,alreadyCommitted:false,rollbackAvailable:true,activeGeneration:true})
     }
 
-    if (method === 'DELETE' && action === 'delete-objects') {
-      const body = await request.json() as {keys?:unknown}
-      if (!Array.isArray(body.keys) || body.keys.length > 1000 || body.keys.some(key=>!isObjectKey(key))) {
-        return json({error:'R2 刪除清單不正確；每次最多 1000 個 Object。'},400)
+    if (method === 'POST' && action === 'restore-rollback') {
+      const control = await getRestoreControl(env.DB)
+      if (!control.rollbackPrefix) return json({error:'目前沒有可用的上一版本回滾資料。'},409)
+      const schema = await getSchema(env)
+      const tables = schema.filter(item=>item.type === 'table' && item.name !== 'd1_migrations')
+      const statements:D1PreparedStatement[] = []
+      for (const table of tables) {
+        const previousName = restorePreviousTableName(table.name)
+        if (!stageTableExists(schema,previousName)) return json({error:'上一版本 D1 快照缺失：'+table.name},409)
+        const columns = await getTableColumns(env,table.name)
+        statements.push(env.DB.prepare('DELETE FROM '+quoteIdentifier(table.name)))
+        statements.push(env.DB.prepare(
+          'INSERT INTO '+quoteIdentifier(table.name)+' ('+columns.map(quoteIdentifier).join(',')+') SELECT '+columns.map(quoteIdentifier).join(',')+' FROM '+quoteIdentifier(previousName)
+        ))
       }
-      const keys = body.keys as string[]
+      const nextControl = {
+        activePrefix:control.rollbackPrefix,
+        rollbackPrefix:null,
+        restoreId:null,
+        rolledBackAt:new Date().toISOString()
+      }
+      statements.push(env.DB.prepare(
+        'INSERT INTO app_state(state_key,value_json,updated_at) VALUES(?,?,?) ON CONFLICT(state_key) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at'
+      ).bind(RESTORE_CONTROL_KEY,JSON.stringify(nextControl),Date.now()))
+      await env.DB.batch(statements)
+      return json({ok:true,rolledBack:true})
+    }
+
+    if (method === 'DELETE' && action === 'restore-stage-cleanup') {
+      const restoreId = url.searchParams.get('restoreId')
+      if (!isRestoreId(restoreId)) return json({error:'還原工作識別碼不正確。'},400)
+      const prefix = stagingStoragePrefix(restoreId)
+      const control = await getRestoreControl(env.DB)
+      if (control.activePrefix === prefix) return json({error:'這個暫存版本已經是正式使用版本，不能清理。'},409)
+      const cursor = url.searchParams.get('cursor') || undefined
+      const result = await env.DATA.list({prefix,limit:500,...(cursor?{cursor}:{})})
+      const keys = (result.objects||[]).map(item=>item.key)
       if (keys.length) await env.DATA.delete(keys)
-      return json({ok:true,deleted:keys.length})
+      if (!result.truncated) {
+        const schema = await getSchema(env)
+        const statements:D1PreparedStatement[] = []
+        for (const table of schema.filter(item=>item.type === 'table' && item.name !== 'd1_migrations')) {
+          statements.push(env.DB.prepare('DROP TABLE IF EXISTS '+quoteIdentifier(restoreStageTableName(restoreId,table.name))))
+        }
+        if (statements.length) await env.DB.batch(statements)
+      }
+      return json({ok:true,deleted:keys.length,truncated:result.truncated,cursor:result.truncated?result.cursor:null})
     }
 
     return json({error:'找不到完整備份 API 路由。'},404)
