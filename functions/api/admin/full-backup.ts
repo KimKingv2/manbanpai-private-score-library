@@ -103,8 +103,10 @@ function validateRows(rows:unknown,columns:string[],tableName:string):Array<Reco
     return row as Record<string,unknown>
   })
 }
-function stageTableExists(schema:SchemaRow[],tableName:string):boolean {
-  return schema.some(item=>item.type === 'table' && item.name === tableName)
+async function internalTableExists(env:Env,tableName:string):Promise<boolean> {
+  const row = await env.DB.prepare("SELECT 1 AS present FROM sqlite_master WHERE type='table' AND name=?")
+    .bind(tableName).first<{present:number}>()
+  return Number(row?.present) === 1
 }
 function isInternalObjectKey(key:string):boolean {
   return key.startsWith(RESTORE_OBJECT_ROOT)
@@ -209,12 +211,14 @@ export const onRequest:PagesFunction<Env> = async ({request,env}) => {
     if (method === 'GET' && action === 'restore-state') {
       const control = await getRestoreControl(env.DB)
       const schema = await getSchema(env)
-      const previousTables = schema.filter(item=>item.type === 'table').map(item=>item.name)
-      const rollbackTablesReady = (await applicationTables(env)).every(table=>previousTables.includes(restorePreviousTableName(table.name)))
+      let rollbackTablesReady = true
+      for (const table of await applicationTables(env)) {
+        if (!await internalTableExists(env,restorePreviousTableName(table.name))) { rollbackTablesReady = false; break }
+      }
       return json({
         activeGeneration:!!control.activePrefix,
         activeRestoreId:control.restoreId || null,
-        rollbackAvailable:!!control.rollbackPrefix && rollbackTablesReady,
+        rollbackAvailable:control.rollbackPrefix !== null && rollbackTablesReady,
         committedAt:control.committedAt || null,
         rolledBackAt:control.rolledBackAt || null
       })
@@ -248,7 +252,7 @@ export const onRequest:PagesFunction<Env> = async ({request,env}) => {
       const schema = await getSchema(env)
       if (!schema.some(item=>item.type === 'table' && item.name === tableName)) return json({error:'備份中的資料表不存在於目前 Schema。'},409)
       const stageName = restoreStageTableName(restoreId,tableName)
-      if (!stageTableExists(schema,stageName)) return json({error:'尚未初始化這次還原的 D1 暫存資料表。'},409)
+      if (!await internalTableExists(env,stageName)) return json({error:'尚未初始化這次還原的 D1 暫存資料表。'},409)
       const columns = await getTableColumns(env,tableName)
       const body = await request.json() as {rows?:unknown}
       const rows = validateRows(body.rows,columns,tableName)
@@ -411,13 +415,13 @@ export const onRequest:PagesFunction<Env> = async ({request,env}) => {
 
     if (method === 'POST' && action === 'restore-rollback') {
       const control = await getRestoreControl(env.DB)
-      if (!control.rollbackPrefix) return json({error:'目前沒有可用的上一版本回滾資料。'},409)
+      if (control.rollbackPrefix === null) return json({error:'目前沒有可用的上一版本回滾資料。'},409)
       const schema = await getSchema(env)
       const tables = schema.filter(item=>item.type === 'table' && item.name !== 'd1_migrations')
       const statements:D1PreparedStatement[] = []
       for (const table of tables) {
         const previousName = restorePreviousTableName(table.name)
-        if (!stageTableExists(schema,previousName)) return json({error:'上一版本 D1 快照缺失：'+table.name},409)
+        if (!await internalTableExists(env,previousName)) return json({error:'上一版本 D1 快照缺失：'+table.name},409)
         const columns = await getTableColumns(env,table.name)
         statements.push(env.DB.prepare('DELETE FROM '+quoteIdentifier(table.name)))
         statements.push(env.DB.prepare(
