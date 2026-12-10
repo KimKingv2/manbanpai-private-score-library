@@ -50,10 +50,12 @@ export const onRequest: PagesFunction<Env> = async ({ request, env, params }) =>
       const defaultMime = kind === 'pdf' ? 'application/pdf' : kind === 'mp3' ? 'audio/mpeg' : 'audio/midi'
       const suppliedMime = (request.headers.get('Content-Type') || defaultMime).split(';')[0].slice(0,100)
       const mimeType = kind === 'pdf' ? 'application/pdf' : kind === 'mp3' ? 'audio/mpeg' : suppliedMime
+      const previousObjectKey = index[kind]?.objectKey || legacyObjectKey
       await env.DATA.put(readableObjectKey,bytes,{httpMetadata:{contentType:mimeType,cacheControl:'private, no-cache'},customMetadata:{fileName:name}})
       const metadata: AssetMetadata = {fileName:name,mimeType,sizeBytes:bytes.byteLength,uploadedAt:now(),objectKey:readableObjectKey}
       index[kind] = metadata
       await env.DB.prepare('INSERT INTO app_state(state_key,value_json,updated_at) VALUES(?,?,?) ON CONFLICT(state_key) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at').bind(stateKey,JSON.stringify(index),now()).run()
+      if (previousObjectKey !== readableObjectKey) await env.DATA.delete(previousObjectKey)
       return json({ok:true,asset:{...metadata,url:`/api/score-assets/${encodeURIComponent(scoreId)}/${kind}`}},201)
     }
 
