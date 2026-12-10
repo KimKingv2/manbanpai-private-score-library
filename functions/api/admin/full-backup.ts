@@ -13,6 +13,7 @@ import {
   RESTORE_CONTROL_KEY,
   RESTORE_WRITE_GATE_KEY,
   RESTORE_WRITE_LEASE_PREFIX,
+  RESTORE_CLEANUP_PREFIX,
   RESTORE_OBJECT_ROOT
 } from '../../_lib/storage'
 
@@ -47,11 +48,24 @@ async function waitForApplicationWritesToDrain(env:Env,timeoutMs=10_000):Promise
 }
 
 function appStateExportFilter():string {
-  return "state_key NOT IN (?,?) AND substr(state_key,1,?) <> ?"
+  return "state_key NOT IN (?,?) AND substr(state_key,1,?) <> ? AND substr(state_key,1,?) <> ?"
 }
 
 function bindAppStateExportFilter(statement:D1PreparedStatement):D1PreparedStatement {
-  return statement.bind(RESTORE_CONTROL_KEY,RESTORE_WRITE_GATE_KEY,RESTORE_WRITE_LEASE_PREFIX.length,RESTORE_WRITE_LEASE_PREFIX)
+  return statement.bind(
+    RESTORE_CONTROL_KEY,RESTORE_WRITE_GATE_KEY,
+    RESTORE_WRITE_LEASE_PREFIX.length,RESTORE_WRITE_LEASE_PREFIX,
+    RESTORE_CLEANUP_PREFIX.length,RESTORE_CLEANUP_PREFIX
+  )
+}
+
+async function isStagingGenerationWritable(env:Env,restoreId:string):Promise<boolean> {
+  const prefix = stagingStoragePrefix(restoreId)
+  const control = await getRestoreControl(env.DB)
+  if (control.activePrefix === prefix || control.rollbackPrefix === prefix) return false
+  const cleanup = await env.DB.prepare('SELECT 1 AS present FROM app_state WHERE state_key=?')
+    .bind(RESTORE_CLEANUP_PREFIX+restoreId).first<{present:number}>()
+  return Number(cleanup?.present) !== 1
 }
 
 async function getSchema(env:Env):Promise<SchemaRow[]> {
@@ -191,7 +205,7 @@ export const onRequest:PagesFunction<Env> = async ({request,env}) => {
         let statement = env.DB.prepare('SELECT COUNT(*) AS count FROM '+quoteIdentifier(table.name))
         if (table.name === 'app_state') {
           statement = env.DB.prepare('SELECT COUNT(*) AS count FROM app_state WHERE '+appStateExportFilter())
-            .bind(RESTORE_CONTROL_KEY,RESTORE_WRITE_GATE_KEY,RESTORE_WRITE_LEASE_PREFIX.length,RESTORE_WRITE_LEASE_PREFIX)
+            .bind(RESTORE_CONTROL_KEY,RESTORE_WRITE_GATE_KEY,RESTORE_WRITE_LEASE_PREFIX.length,RESTORE_WRITE_LEASE_PREFIX,RESTORE_CLEANUP_PREFIX.length,RESTORE_CLEANUP_PREFIX)
         }
         const result = await statement.first<{count:number}>()
         tables.push({name:table.name,count:Number(result?.count) || 0})
@@ -260,6 +274,9 @@ export const onRequest:PagesFunction<Env> = async ({request,env}) => {
     if (method === 'POST' && action === 'restore-stage-init') {
       const body = await request.json() as {restoreId?:unknown;schemaSignature?:unknown}
       if (!isRestoreId(body.restoreId)) return json({error:'還原工作識別碼不正確。'},400)
+      if (!await isStagingGenerationWritable(env,body.restoreId)) {
+        return json({error:'這個暫存版本已是正式／回滾版本，或正在清理，不能重新初始化。'},409)
+      }
       const schema = await getSchema(env)
       if (body.schemaSignature !== await schemaSignature(schema)) {
         return json({error:'備份與目前網站 D1 Schema 不相容，尚未建立暫存資料。'},409)
@@ -282,6 +299,9 @@ export const onRequest:PagesFunction<Env> = async ({request,env}) => {
       if (!isRestoreId(restoreId) || !isTableName(tableName) || tableName === 'd1_migrations') {
         return json({error:'D1 暫存分頁參數不正確。'},400)
       }
+      if (!await isStagingGenerationWritable(env,restoreId)) {
+        return json({error:'這個暫存版本已是正式／回滾版本，或正在清理，不能再寫入。'},409)
+      }
       const schema = await getSchema(env)
       if (!schema.some(item=>item.type === 'table' && item.name === tableName)) return json({error:'備份中的資料表不存在於目前 Schema。'},409)
       const stageName = restoreStageTableName(restoreId,tableName)
@@ -292,7 +312,10 @@ export const onRequest:PagesFunction<Env> = async ({request,env}) => {
       if (tableName === 'app_state' && rows.some(row =>
         row.state_key === RESTORE_CONTROL_KEY ||
         row.state_key === RESTORE_WRITE_GATE_KEY ||
-        (typeof row.state_key === 'string' && row.state_key.startsWith(RESTORE_WRITE_LEASE_PREFIX))
+        (typeof row.state_key === 'string' && (
+          row.state_key.startsWith(RESTORE_WRITE_LEASE_PREFIX) ||
+          row.state_key.startsWith(RESTORE_CLEANUP_PREFIX)
+        ))
       )) {
         return json({error:'備份資料包含保留中的維護控制資料，拒絕寫入暫存表。'},400)
       }
@@ -308,6 +331,9 @@ export const onRequest:PagesFunction<Env> = async ({request,env}) => {
       const restoreId = url.searchParams.get('restoreId')
       const key = url.searchParams.get('key')
       if (!isRestoreId(restoreId) || !isObjectKey(key)) return json({error:'R2 暫存物件參數不正確。'},400)
+      if (method === 'PUT' && !await isStagingGenerationWritable(env,restoreId)) {
+        return json({error:'這個暫存版本已是正式／回滾版本，或正在清理，不能再上傳。'},409)
+      }
       const physicalKey = stagingStoragePrefix(restoreId) + key
       if (physicalKey.length > 1024) return json({error:'加上暫存前綴後的 R2 Object Key 超過限制。'},400)
       if (method === 'HEAD') {
@@ -330,6 +356,9 @@ export const onRequest:PagesFunction<Env> = async ({request,env}) => {
     if (method === 'POST' && action === 'restore-stage-multipart-start') {
       const body = await request.json() as {restoreId?:unknown;key?:unknown;metadata?:string}
       if (!isRestoreId(body.restoreId) || !isObjectKey(body.key)) return json({error:'R2 Multipart 暫存參數不正確。'},400)
+      if (!await isStagingGenerationWritable(env,body.restoreId)) {
+        return json({error:'這個暫存版本已是正式／回滾版本，或正在清理，不能再建立分塊上傳。'},409)
+      }
       const physicalKey = stagingStoragePrefix(body.restoreId) + body.key
       if (physicalKey.length > 1024) return json({error:'加上暫存前綴後的 R2 Object Key 超過限制。'},400)
       const {httpMetadata,customMetadata} = parseMetadata(typeof body.metadata === 'string' ? body.metadata : null)
@@ -348,6 +377,9 @@ export const onRequest:PagesFunction<Env> = async ({request,env}) => {
       if (!isRestoreId(restoreId) || !isObjectKey(key) || !uploadId || !Number.isInteger(partNumber) || partNumber < 1 || partNumber > 10000) {
         return json({error:'Multipart 分塊參數不正確。'},400)
       }
+      if (!await isStagingGenerationWritable(env,restoreId)) {
+        return json({error:'這個暫存版本已是正式／回滾版本，或正在清理，不能再上傳分塊。'},409)
+      }
       const declaredSize = Number(request.headers.get('Content-Length') || 0)
       if (declaredSize > 9*1024*1024) return json({error:'單一分塊不能超過 9 MB。'},413)
       const bytes = await request.arrayBuffer()
@@ -363,6 +395,9 @@ export const onRequest:PagesFunction<Env> = async ({request,env}) => {
           !Array.isArray(body.parts) || body.parts.length < 1 || body.parts.length > 10000) {
         return json({error:'Multipart 完成參數不正確。'},400)
       }
+      if (!await isStagingGenerationWritable(env,body.restoreId)) {
+        return json({error:'這個暫存版本已是正式／回滾版本，或正在清理，不能完成分塊上傳。'},409)
+      }
       const parts = body.parts.map((part:any)=>({partNumber:Number(part?.partNumber),etag:String(part?.etag || '')}))
       if (parts.some(part=>!Number.isInteger(part.partNumber) || part.partNumber < 1 || part.partNumber > 10000 || !part.etag)) {
         return json({error:'Multipart Part ETag 不正確。'},400)
@@ -376,6 +411,9 @@ export const onRequest:PagesFunction<Env> = async ({request,env}) => {
       const body = await request.json() as {restoreId?:unknown;key?:unknown;uploadId?:unknown}
       if (!isRestoreId(body.restoreId) || !isObjectKey(body.key) || typeof body.uploadId !== 'string' || !body.uploadId) {
         return json({error:'Multipart 取消參數不正確。'},400)
+      }
+      if (!await isStagingGenerationWritable(env,body.restoreId)) {
+        return json({error:'這個暫存版本已是正式／回滾版本，或正在清理，不能終止分塊上傳。'},409)
       }
       await env.DATA.resumeMultipartUpload(stagingStoragePrefix(body.restoreId)+body.key,body.uploadId).abort()
       return json({ok:true})
@@ -470,10 +508,10 @@ export const onRequest:PagesFunction<Env> = async ({request,env}) => {
           if (table.name === 'app_state') {
             statements.push(env.DB.prepare(
               'CREATE TABLE '+quoteIdentifier(table.previousName)+' AS SELECT * FROM app_state WHERE '+appStateExportFilter()
-            ).bind(RESTORE_CONTROL_KEY,RESTORE_WRITE_GATE_KEY,RESTORE_WRITE_LEASE_PREFIX.length,RESTORE_WRITE_LEASE_PREFIX))
+            ).bind(RESTORE_CONTROL_KEY,RESTORE_WRITE_GATE_KEY,RESTORE_WRITE_LEASE_PREFIX.length,RESTORE_WRITE_LEASE_PREFIX,RESTORE_CLEANUP_PREFIX.length,RESTORE_CLEANUP_PREFIX))
             statements.push(env.DB.prepare(
               'DELETE FROM app_state WHERE '+appStateExportFilter()
-            ).bind(RESTORE_CONTROL_KEY,RESTORE_WRITE_GATE_KEY,RESTORE_WRITE_LEASE_PREFIX.length,RESTORE_WRITE_LEASE_PREFIX))
+            ).bind(RESTORE_CONTROL_KEY,RESTORE_WRITE_GATE_KEY,RESTORE_WRITE_LEASE_PREFIX.length,RESTORE_WRITE_LEASE_PREFIX,RESTORE_CLEANUP_PREFIX.length,RESTORE_CLEANUP_PREFIX))
           } else {
             statements.push(env.DB.prepare('CREATE TABLE '+quoteIdentifier(table.previousName)+' AS SELECT * FROM '+quoteIdentifier(table.name)))
             statements.push(env.DB.prepare('DELETE FROM '+quoteIdentifier(table.name)))
@@ -525,7 +563,7 @@ export const onRequest:PagesFunction<Env> = async ({request,env}) => {
           if (table.name === 'app_state') {
             statements.push(env.DB.prepare(
               'DELETE FROM app_state WHERE '+appStateExportFilter()
-            ).bind(RESTORE_CONTROL_KEY,RESTORE_WRITE_GATE_KEY,RESTORE_WRITE_LEASE_PREFIX.length,RESTORE_WRITE_LEASE_PREFIX))
+            ).bind(RESTORE_CONTROL_KEY,RESTORE_WRITE_GATE_KEY,RESTORE_WRITE_LEASE_PREFIX.length,RESTORE_WRITE_LEASE_PREFIX,RESTORE_CLEANUP_PREFIX.length,RESTORE_CLEANUP_PREFIX))
           } else {
             statements.push(env.DB.prepare('DELETE FROM '+quoteIdentifier(table.name)))
           }
