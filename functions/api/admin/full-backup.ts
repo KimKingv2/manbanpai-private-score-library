@@ -315,7 +315,8 @@ export const onRequest:PagesFunction<Env> = async ({request,env}) => {
         row.state_key === RESTORE_WRITE_GATE_KEY ||
         (typeof row.state_key === 'string' && (
           row.state_key.startsWith(RESTORE_WRITE_LEASE_PREFIX) ||
-          row.state_key.startsWith(RESTORE_CLEANUP_PREFIX)
+          row.state_key.startsWith(RESTORE_CLEANUP_PREFIX) ||
+          row.state_key.startsWith(RESTORE_MULTIPART_PREFIX)
         ))
       )) {
         return json({error:'備份資料包含保留中的維護控制資料，拒絕寫入暫存表。'},400)
