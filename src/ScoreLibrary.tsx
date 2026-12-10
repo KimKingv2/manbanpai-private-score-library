@@ -1563,8 +1563,10 @@ export default function ScoreLibrary() {
           <div className="score-library-header-actions">
             {isAdmin ? <>
               <button type="button" className="score-library-button" disabled={libraryBusy} onClick={() => setBatchTypePickerOpen(true)}>批次匯入四件套</button>
-              <button type="button" className="score-library-button" disabled={libraryBusy} onClick={exportLibraryBackup}>匯出備份</button>
-              <button type="button" className="score-library-button" disabled={libraryBusy} onClick={() => backupInputRef.current?.click()}>匯入備份</button>
+              <button type="button" className="score-library-button" disabled={libraryBusy} onClick={exportFullLibraryBackup}>完整備份</button>
+              <button type="button" className="score-library-button" disabled={libraryBusy} onClick={() => fullBackupInputRef.current?.click()}>完整還原</button>
+              <button type="button" className="score-library-button" disabled={libraryBusy} onClick={exportLibraryBackup}>JSON 匯出</button>
+              <button type="button" className="score-library-button" disabled={libraryBusy} onClick={() => backupInputRef.current?.click()}>JSON 匯入</button>
               <button type="button" className="score-library-button" onClick={() => { void openNoticeManager() }}>朋友訪問管理</button>
               <button type="button" className="score-library-button score-library-button-primary" onClick={openNewScore}>＋ 新增樂譜</button>
             </> : <span className="score-library-meta-chip">歡迎！{name}，從第一個音符開始，今天也慢慢來。</span>}
@@ -1574,6 +1576,7 @@ export default function ScoreLibrary() {
         </header>
         <input ref={batchFilesInputRef} type="file" accept=".musicxml,.xml,.pdf,.mp3,.mid,.midi,application/xml,text/xml,application/pdf,audio/mpeg,audio/midi" multiple hidden onChange={(event) => { void handleBatchImport(event.currentTarget.files, batchImportType); event.currentTarget.value = '' }} />
         <input ref={backupInputRef} type="file" accept=".json,application/json" hidden onChange={(event) => { void handleBackupImport(event.currentTarget.files?.[0]); event.currentTarget.value = '' }} />
+        <input ref={fullBackupInputRef} type="file" accept=".tar,application/x-tar" hidden onChange={(event) => { void handleFullLibraryBackupImport(event.currentTarget.files?.[0]); event.currentTarget.value = '' }} />
         <input ref={singleFileInputRef} type="file" accept=".musicxml,.xml,application/xml,text/xml" hidden onChange={(event) => { void handleSingleMusicXmlFile(event.currentTarget.files?.[0]); event.currentTarget.value = '' }} />
         <input ref={pdfFileInputRef} type="file" accept={ASSET_KIND_CONFIG.pdf.accept} hidden onChange={(event) => { void handleAssetFile('pdf', event.currentTarget.files?.[0]); event.currentTarget.value = '' }} />
         <input ref={mp3FileInputRef} type="file" accept={ASSET_KIND_CONFIG.mp3.accept} hidden onChange={(event) => { void handleAssetFile('mp3', event.currentTarget.files?.[0]); event.currentTarget.value = '' }} />
