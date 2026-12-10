@@ -4,8 +4,8 @@ import {
   clearExpiredRestoreWriteLeases,
   countActiveRestoreWriteLeases,
   getRestoreControl,
+  getRestoreWriteGate,
   isRestoreId,
-  isValidStoragePrefix,
   releaseRestoreWriteLock,
   restorePreviousTableName,
   restoreStageTableName,
@@ -241,27 +241,19 @@ export const onRequest:PagesFunction<Env> = async ({request,env}) => {
       for (const table of await applicationTables(env)) {
         if (!await internalTableExists(env,restorePreviousTableName(table.name))) { rollbackTablesReady = false; break }
       }
-      const gate = await (async()=>{
-        const row = await env.DB.prepare('SELECT value_json FROM app_state WHERE state_key=?')
-          .bind(RESTORE_WRITE_GATE_KEY).first<{value_json:string}>()
-        try {
-          const parsed = row?.value_json ? JSON.parse(row.value_json) as {locked?:unknown;owner?:unknown;lockedAt?:unknown;lockExpiresAt?:unknown} : {}
-          return {
-            locked:parsed.locked === true,
-            lockedAt:typeof parsed.lockedAt === 'number' ? parsed.lockedAt : null,
-            activeWrites:await countActiveRestoreWriteLeases(env.DB)
-          }
-        } catch {
-          return {locked:true,lockedAt:null,activeWrites:-1}
-        }
-      })()
+      const gate = await getRestoreWriteGate(env.DB)
+      const maintenance = {
+        locked:gate.locked,
+        lockedAt:gate.lockedAt,
+        activeWrites:await countActiveRestoreWriteLeases(env.DB)
+      }
       return json({
         activeGeneration:!!control.activePrefix,
         activeRestoreId:control.restoreId || null,
         rollbackAvailable:control.rollbackPrefix !== null && rollbackTablesReady,
         committedAt:control.committedAt || null,
         rolledBackAt:control.rolledBackAt || null,
-        maintenance:gate
+        maintenance
       })
     }
 
