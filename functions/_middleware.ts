@@ -27,7 +27,7 @@ export const onRequest: PagesFunction<Env> = async (context) => {
     // cutover cannot overlap a request that is still mutating a generation.
     // Commit and rollback acquire the exclusive maintenance lock themselves.
     const restoreAction = path === '/api/admin/full-backup' ? url.searchParams.get('action') : null
-    const ownsRestoreGate = restoreAction === 'restore-stage-commit' || restoreAction === 'restore-rollback'
+    const ownsRestoreGate = restoreAction === 'restore-stage-commit' || restoreAction === 'restore-rollback' || restoreAction === 'restore-stage-cleanup'
     if (path.startsWith('/api/') && method !== 'GET' && method !== 'HEAD' && !ownsRestoreGate) {
       leaseKey = await acquireApplicationWriteLease(context.env.DB)
       if (!leaseKey) {
