@@ -2,6 +2,7 @@ export const RESTORE_CONTROL_KEY = '__manbanpai_restore_control'
 export const RESTORE_WRITE_GATE_KEY = '__manbanpai_restore_write_gate'
 export const RESTORE_WRITE_LEASE_PREFIX = '__manbanpai_write_lease__'
 export const RESTORE_CLEANUP_PREFIX = '__manbanpai_restore_cleanup__'
+export const RESTORE_MULTIPART_PREFIX = '__manbanpai_restore_multipart__'
 export const RESTORE_OBJECT_ROOT = '__mb_generation/'
 
 export const RESTORE_WRITE_LEASE_TTL_MS = 60 * 60 * 1000
@@ -35,7 +36,8 @@ export function isRestoreInternalAppStateKey(key:string):boolean {
   return key === RESTORE_CONTROL_KEY ||
     key === RESTORE_WRITE_GATE_KEY ||
     key.startsWith(RESTORE_WRITE_LEASE_PREFIX) ||
-    key.startsWith(RESTORE_CLEANUP_PREFIX)
+    key.startsWith(RESTORE_CLEANUP_PREFIX) ||
+    key.startsWith(RESTORE_MULTIPART_PREFIX)
 }
 
 export async function ensureRestoreWriteGate(db:D1Database):Promise<void> {
