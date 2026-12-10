@@ -820,8 +820,6 @@ export default function ScoreLibrary() {
 
 
   async function exportFullLibraryBackup() {
-    const safeToSnapshot = window.confirm('準備建立完整曲庫快照。請先暫停其他分頁的新增、編輯、刪除與上傳，避免備份期間資料變動。\n\n備份 TAR 不會加密，請存放在私人磁碟。要繼續嗎？')
-    if (!safeToSnapshot) return
     const picker = (window as unknown as {showSaveFilePicker?: (options:unknown)=>Promise<{createWritable:()=>Promise<any>}>}).showSaveFilePicker
     if (!picker) {
       setLibraryOperationMessage('完整備份需要支援 File System Access API 的桌面 Chrome／Edge。請使用桌面瀏覽器操作。')
@@ -838,6 +836,8 @@ export default function ScoreLibrary() {
       setLibraryOperationMessage(error instanceof Error ? '無法建立備份檔：'+error.message : '無法建立備份檔。')
       return
     }
+    const safeToSnapshot = window.confirm('準備建立完整曲庫快照。請先暫停其他分頁的新增、編輯、刪除與上傳，避免備份期間資料變動。\n\n備份 TAR 不會加密，請存放在私人磁碟。要繼續嗎？')
+    if (!safeToSnapshot) return
 
     setLibraryBusy(true)
     setLibraryOperationMessage('正在讀取 D1 資料與 R2 全部物件清單…')
