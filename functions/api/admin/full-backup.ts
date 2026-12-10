@@ -80,6 +80,16 @@ export const onRequest:PagesFunction<Env> = async ({request,env}) => {
       return json({schemaSignature:await schemaSignature(schema),schema})
     }
 
+    if (method === 'GET' && action === 'database-counts') {
+      const schema = await getSchema(env)
+      const tables = []
+      for (const table of schema.filter(item=>item.type === 'table')) {
+        const result = await env.DB.prepare(`SELECT COUNT(*) AS count FROM ${quoteIdentifier(table.name)}`).first<{count:number}>()
+        tables.push({name:table.name,count:Number(result?.count) || 0})
+      }
+      return json({tables})
+    }
+
     if (method === 'GET' && action === 'database') {
       const schema = await getSchema(env)
       const tables = schema.filter(item=>item.type === 'table')
