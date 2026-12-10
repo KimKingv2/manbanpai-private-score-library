@@ -996,6 +996,13 @@ export default function ScoreLibrary() {
       if (!/<(?:[\w.-]+:)?score-(?:partwise|timewise)\b/i.test(xmlText)) {
         throw new Error('MusicXML 無法讀取或內容格式不正確。請重新選擇有效的 .musicxml / .xml 檔案。')
       }
+      if (fileUrl.startsWith(SCORE_FILE_PREFIX)) {
+        const xmlId = fileUrl.slice(SCORE_FILE_PREFIX.length)
+        const storedXml = await getStoredScoreFile(xmlId)
+        if (!storedXml) throw new Error('雲端 MusicXML 不存在，請重新選擇檔案。')
+        // Finalize the readable folder using the title, artist and type saved in this form.
+        await putStoredScoreFile({ ...storedXml, text:xmlText }, { scoreId, title, artist, type:draft.type })
+      }
       const nextAssets: Partial<Record<AssetKind, StoredAssetInfo>> = { ...(scoreAssetsMap[scoreId] ?? {}) }
       for (const kind of ['pdf','mp3','midi'] as const) {
         const file = pendingAssetFiles[kind]
