@@ -1,4 +1,4 @@
-import { getActiveStoragePrefix, withStoragePrefix } from '../../_lib/storage'
+import { getActiveStoragePrefix, withStoragePrefix } from '../_lib/storage'
 import { getSession, isGuestNameAllowed, type CloudEnv } from '../_lib/auth'
 interface Env extends CloudEnv {}
 type SharedCoverMetadata = { fileName:string; mimeType:string; sizeBytes:number; uploadedAt:number; sha256:string }
