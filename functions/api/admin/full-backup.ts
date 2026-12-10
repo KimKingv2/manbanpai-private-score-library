@@ -446,7 +446,9 @@ export const onRequest:PagesFunction<Env> = async ({request,env}) => {
       if (!isRestoreId(restoreId)) return json({error:'還原工作識別碼不正確。'},400)
       const prefix = stagingStoragePrefix(restoreId)
       const control = await getRestoreControl(env.DB)
-      if (control.activePrefix === prefix) return json({error:'這個暫存版本已經是正式使用版本，不能清理。'},409)
+      if (control.activePrefix === prefix || control.rollbackPrefix === prefix) {
+        return json({error:'這個儲存版本仍是正式使用版本或保留中的回滾版本，不能清理。'},409)
+      }
       const cursor = url.searchParams.get('cursor') || undefined
       const result = await env.DATA.list({prefix,limit:500,...(cursor?{cursor}:{})})
       const keys = (result.objects||[]).map(item=>item.key)
