@@ -122,17 +122,19 @@ GitHub Actions 工作流程位於 `.github/workflows/pages-deployment.yml`。當
 
 ## 完整備份與還原
 
-管理員頁面提供兩組資料操作：
+管理員頁面提供完整曲庫備份、暫存式還原與上一版本回滾：
 
-- **完整備份：** 下載單一 `.tar` 封存檔，包含 D1 應用資料表、R2 Bucket 中全部物件的原始 bytes、Object Key、HTTP Metadata 與 Custom Metadata。
-- **完整還原：** 選取先前的完整 TAR，先檢查備份版本、D1 Schema、資料列數及 R2 物件清單，再依序還原 R2、D1，最後刪除備份內不存在的多餘 R2 物件。
-- **JSON 匯出／匯入：** 舊版相容功能保留；JSON 只含曲目資料與可嵌入的 MusicXML，不含 PDF／MP3／MIDI 二進位檔，不是完整備份。
+- **完整備份：** 下載單一 `.tar`，含 D1 應用資料表分頁、R2 活動版本的全部物件原始 bytes、Object Key、HTTP Metadata 與 Custom Metadata。
+- **完整還原：** 先把 R2 物件寫入獨立的 `__mb_generation/{restoreId}/` 前綴，再把 D1 rows 寫入影子表。系統核對頁數、欄位、row counts、每個 R2 物件大小，以及 D1 中 MusicXML／PDF／MP3／MIDI／封面／音源的檔案引用後，才執行最後切換。
+- **原子切換：** D1 使用一個 `D1Database.batch()` 事務保存目前應用資料表快照、替換 D1 rows，並更新活動 R2 generation prefix。Cloudflare D1 保證 batch 中所有語句同一事務提交，任一語句失敗則整批回滾；R2 新檔在切換前已完整上傳，因此不再需要在切換時逐件覆蓋現有 R2 檔案。
+- **回滾：** 管理者可使用「回滾上次還原」將 D1 與活動 R2 prefix 一起切回上一版本。下一次成功還原會更新上一版本快照。上一版本資料不會自動刪除，請在確認新版本穩定後再制定清理政策。
+- **JSON 匯出／匯入：** 舊版相容功能保留；JSON 不含 PDF／MP3／MIDI 二進位檔，不是完整備份。
 
-完整備份使用瀏覽器 File System Access API 直接串流寫入使用者選擇的檔案，不把整個 R2 Bucket 讀入記憶體；完整還原從 TAR 逐件讀取。大物件使用 R2 Multipart Upload，避免一次性請求超過 Cloudflare Free／Pro 的 100 MB 入站請求大小限制。此功能目前需要支援 File System Access API 的桌面 Chrome／Edge。
+完整備份使用桌面 Chrome／Edge 的 File System Access API 串流寫入使用者選擇的檔案，不把整個 R2 Bucket 載入記憶體。D1 每頁只讀取 10 筆，避免單次查詢超過 Cloudflare D1 的 50 MB query-result 上限。大 R2 物件用 Multipart Upload；還原解析 TAR 時以 Blob slice 引用檔案區段，逐件／逐頁提交。
 
-還原只接受與目前網站 D1 Schema 完全相同的備份版本；不會替空白 D1 自動建立／遷移 Schema。還原過程不是 D1 與 R2 的跨服務原子交易：若 R2 上傳中斷，D1 尚未開始清除，但部分 R2 物件可能已更新；若 D1 重建中斷，資料列可能只還原一部分。遇到中斷時不要繼續編輯，使用同一份完整備份重新執行還原。每次重大操作前應先下載目前狀態的完整備份。
+暫存版本與舊版本都留在同一個專案 R2 Bucket，無需額外建立 Cloudflare D1 或 R2 資源，但還原期間會增加暫時性儲存用量；成功切換後，上一版本仍保留以供回滾。D1 的影子表與上一版快照也會佔用資料庫儲存空間。還原要求目前網站 D1 Schema 完全一致，不會自動建立新 schema 或執行 migrations。
 
-TAR 檔本身未加密，內含私人曲譜、音源、封面與應用設定資料；請保存在私人磁碟，並避免上傳到公開檔案分享空間。Cloudflare Pages Secrets、密碼、API Token、R2 Access Key 等憑證不會匯出。
+TAR 檔本身未加密，內含私人曲譜、音源、封面與應用設定資料；請保存在私人磁碟，避免上傳到公開分享空間。Cloudflare Pages Secrets、密碼、API Token、R2 Access Key 等憑證不會匯出。開始還原前，請先確認已另存目前 Production 的完整備份，並暫停其他分頁的編輯／上傳操作。
 
 ## 備份與資料維護
 
