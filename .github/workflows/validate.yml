@@ -30,3 +30,6 @@ jobs:
 
       - name: Build website
         run: npm run build
+
+      - name: Build Pages Functions
+        run: npx --yes wrangler@4 pages functions build --outdir=.wrangler/pages-functions-check --compatibility-date=2026-10-21
