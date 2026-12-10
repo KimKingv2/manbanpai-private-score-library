@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - feat/full-library-backup-restore
+      - feat/staged-atomic-restore
   pull_request:
     branches:
       - main
