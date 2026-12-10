@@ -1,4 +1,4 @@
-import { getActiveStoragePrefix, withStoragePrefix } from '../../../../_lib/storage'
+import { getActiveStoragePrefix, withStoragePrefix } from '../../../_lib/storage'
 import { getSession, isGuestNameAllowed, type CloudEnv } from '../../../_lib/auth'
 interface Env extends CloudEnv {}
 type AssetKind = 'pdf'|'mp3'|'midi'
