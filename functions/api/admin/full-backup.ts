@@ -1,11 +1,18 @@
 import { getSession, type CloudEnv } from '../../_lib/auth'
 import {
+  acquireRestoreWriteLock,
+  clearExpiredRestoreWriteLeases,
+  countActiveRestoreWriteLeases,
   getRestoreControl,
   isRestoreId,
+  isValidStoragePrefix,
+  releaseRestoreWriteLock,
   restorePreviousTableName,
   restoreStageTableName,
   stagingStoragePrefix,
   RESTORE_CONTROL_KEY,
+  RESTORE_WRITE_GATE_KEY,
+  RESTORE_WRITE_LEASE_PREFIX,
   RESTORE_OBJECT_ROOT
 } from '../../_lib/storage'
 
@@ -28,6 +35,24 @@ const isObjectKey = (value:unknown): value is string =>
 const isTableName = (value:unknown): value is string =>
   typeof value === 'string' && /^[A-Za-z_][A-Za-z0-9_]{0,62}$/.test(value)
 const APP_PAGE_SIZE = 10
+
+async function waitForApplicationWritesToDrain(env:Env,timeoutMs=10_000):Promise<number> {
+  const deadline = Date.now() + timeoutMs
+  while (true) {
+    await clearExpiredRestoreWriteLeases(env.DB)
+    const active = await countActiveRestoreWriteLeases(env.DB)
+    if (active === 0 || Date.now() >= deadline) return active
+    await new Promise(resolve=>setTimeout(resolve,100))
+  }
+}
+
+function appStateExportFilter():string {
+  return "state_key NOT IN (?,?) AND substr(state_key,1,?) <> ?"
+}
+
+function bindAppStateExportFilter(statement:D1PreparedStatement):D1PreparedStatement {
+  return statement.bind(RESTORE_CONTROL_KEY,RESTORE_WRITE_GATE_KEY,RESTORE_WRITE_LEASE_PREFIX.length,RESTORE_WRITE_LEASE_PREFIX)
+}
 
 async function getSchema(env:Env):Promise<SchemaRow[]> {
   const result = await env.DB.prepare(
@@ -131,8 +156,8 @@ export const onRequest:PagesFunction<Env> = async ({request,env}) => {
         let countSql = 'SELECT COUNT(*) AS count FROM '+quoteIdentifier(table.name)
         let countStatement = env.DB.prepare(countSql)
         if (table.name === 'app_state') {
-          countSql += ' WHERE state_key <> ?'
-          countStatement = env.DB.prepare(countSql).bind(RESTORE_CONTROL_KEY)
+          countSql += ' WHERE '+appStateExportFilter()
+          countStatement = bindAppStateExportFilter(env.DB.prepare(countSql))
         }
         const countResult = await countStatement.first<{count:number}>()
         const rowCount = Number(countResult?.count) || 0
@@ -152,9 +177,9 @@ export const onRequest:PagesFunction<Env> = async ({request,env}) => {
       const schema = await getSchema(env)
       if (!schema.some(item=>item.type === 'table' && item.name === tableName)) return json({error:'找不到備份資料表。'},404)
       const quoted = quoteIdentifier(tableName)
-      const where = tableName === 'app_state' ? ' WHERE state_key <> ?' : ''
       const statement = tableName === 'app_state'
-        ? env.DB.prepare('SELECT * FROM '+quoted+where+' ORDER BY rowid LIMIT ? OFFSET ?').bind(RESTORE_CONTROL_KEY,limit,offset)
+        ? env.DB.prepare('SELECT * FROM '+quoted+' WHERE '+appStateExportFilter()+' ORDER BY rowid LIMIT ? OFFSET ?')
+          .bind(RESTORE_CONTROL_KEY,RESTORE_WRITE_GATE_KEY,RESTORE_WRITE_LEASE_PREFIX.length,RESTORE_WRITE_LEASE_PREFIX,limit,offset)
         : env.DB.prepare('SELECT * FROM '+quoted+' ORDER BY rowid LIMIT ? OFFSET ?').bind(limit,offset)
       const result = await statement.all<Record<string,unknown>>()
       return json({rows:result.results || []})
@@ -165,7 +190,8 @@ export const onRequest:PagesFunction<Env> = async ({request,env}) => {
       for (const table of await applicationTables(env)) {
         let statement = env.DB.prepare('SELECT COUNT(*) AS count FROM '+quoteIdentifier(table.name))
         if (table.name === 'app_state') {
-          statement = env.DB.prepare('SELECT COUNT(*) AS count FROM app_state WHERE state_key <> ?').bind(RESTORE_CONTROL_KEY)
+          statement = env.DB.prepare('SELECT COUNT(*) AS count FROM app_state WHERE '+appStateExportFilter())
+            .bind(RESTORE_CONTROL_KEY,RESTORE_WRITE_GATE_KEY,RESTORE_WRITE_LEASE_PREFIX.length,RESTORE_WRITE_LEASE_PREFIX)
         }
         const result = await statement.first<{count:number}>()
         tables.push({name:table.name,count:Number(result?.count) || 0})
@@ -215,12 +241,27 @@ export const onRequest:PagesFunction<Env> = async ({request,env}) => {
       for (const table of await applicationTables(env)) {
         if (!await internalTableExists(env,restorePreviousTableName(table.name))) { rollbackTablesReady = false; break }
       }
+      const gate = await (async()=>{
+        const row = await env.DB.prepare('SELECT value_json FROM app_state WHERE state_key=?')
+          .bind(RESTORE_WRITE_GATE_KEY).first<{value_json:string}>()
+        try {
+          const parsed = row?.value_json ? JSON.parse(row.value_json) as {locked?:unknown;owner?:unknown;lockedAt?:unknown;lockExpiresAt?:unknown} : {}
+          return {
+            locked:parsed.locked === true,
+            lockedAt:typeof parsed.lockedAt === 'number' ? parsed.lockedAt : null,
+            activeWrites:await countActiveRestoreWriteLeases(env.DB)
+          }
+        } catch {
+          return {locked:true,lockedAt:null,activeWrites:-1}
+        }
+      })()
       return json({
         activeGeneration:!!control.activePrefix,
         activeRestoreId:control.restoreId || null,
         rollbackAvailable:control.rollbackPrefix !== null && rollbackTablesReady,
         committedAt:control.committedAt || null,
-        rolledBackAt:control.rolledBackAt || null
+        rolledBackAt:control.rolledBackAt || null,
+        maintenance:gate
       })
     }
 
@@ -256,6 +297,13 @@ export const onRequest:PagesFunction<Env> = async ({request,env}) => {
       const columns = await getTableColumns(env,tableName)
       const body = await request.json() as {rows?:unknown}
       const rows = validateRows(body.rows,columns,tableName)
+      if (tableName === 'app_state' && rows.some(row =>
+        row.state_key === RESTORE_CONTROL_KEY ||
+        row.state_key === RESTORE_WRITE_GATE_KEY ||
+        (typeof row.state_key === 'string' && row.state_key.startsWith(RESTORE_WRITE_LEASE_PREFIX))
+      )) {
+        return json({error:'備份資料包含保留中的維護控制資料，拒絕寫入暫存表。'},400)
+      }
       const quotedColumns = columns.map(quoteIdentifier).join(',')
       const placeholders = columns.map(()=>'?').join(',')
       const insertSql = 'INSERT INTO '+quoteIdentifier(stageName)+' ('+quotedColumns+') VALUES ('+placeholders+')'
@@ -365,9 +413,9 @@ export const onRequest:PagesFunction<Env> = async ({request,env}) => {
       const schema = await getSchema(env)
       const signature = await schemaSignature(schema)
       if (body.schemaSignature !== signature) return json({error:'目前 D1 Schema 已變更，停止切換。'},409)
-      const control = await getRestoreControl(env.DB)
       const newPrefix = stagingStoragePrefix(body.restoreId)
-      if (control.activePrefix === newPrefix && control.restoreId === body.restoreId) {
+      const initialControl = await getRestoreControl(env.DB)
+      if (initialControl.activePrefix === newPrefix && initialControl.restoreId === body.restoreId) {
         return json({ok:true,alreadyCommitted:true,rollbackAvailable:true})
       }
       const tables = schema.filter(item=>item.type === 'table' && item.name !== 'd1_migrations')
@@ -380,7 +428,8 @@ export const onRequest:PagesFunction<Env> = async ({request,env}) => {
         supplied.set(raw.name,{columns:raw.columns as string[],rowCount:Number(raw.rowCount)})
       }
       if (supplied.size !== tables.length) return json({error:'備份資料表數量與目前 Schema 不符。'},409)
-      const statements:D1PreparedStatement[] = []
+
+      const validatedTables:Array<{name:string;columns:string[];stageName:string;previousName:string}> = []
       for (const table of tables) {
         const expected = supplied.get(table.name)
         const columns = await getTableColumns(env,table.name)
@@ -391,54 +440,122 @@ export const onRequest:PagesFunction<Env> = async ({request,env}) => {
         if (!await internalTableExists(env,stageName)) return json({error:'D1 暫存資料表缺失：'+table.name},409)
         const count = await env.DB.prepare('SELECT COUNT(*) AS count FROM '+quoteIdentifier(stageName)).first<{count:number}>()
         if ((Number(count?.count)||0) !== expected.rowCount) return json({error:'D1 暫存資料列數不符：'+table.name},409)
+        validatedTables.push({
+          name:table.name,
+          columns,
+          stageName,
+          previousName:restorePreviousTableName(table.name)
+        })
+      }
 
-        const previousName = restorePreviousTableName(table.name)
-        statements.push(env.DB.prepare('DROP TABLE IF EXISTS '+quoteIdentifier(previousName)))
-        statements.push(env.DB.prepare('CREATE TABLE '+quoteIdentifier(previousName)+' AS SELECT * FROM '+quoteIdentifier(table.name)))
-        statements.push(env.DB.prepare('DELETE FROM '+quoteIdentifier(table.name)))
+      // Close the application write gate atomically, then wait for every
+      // previously admitted mutation to finish before the D1/R2 cutover.
+      if (!await acquireRestoreWriteLock(env.DB,body.restoreId)) {
+        return json({error:'另一項還原／回滾操作正在進行，請稍後重試。',code:'RESTORE_IN_PROGRESS'},423)
+      }
+      try {
+        const activeWrites = await waitForApplicationWritesToDrain(env)
+        if (activeWrites > 0) {
+          return json({
+            error:'仍有寫入請求尚未完成，為避免資料競態已取消這次切換。請稍後重新執行還原。',
+            code:'WRITE_DRAIN_TIMEOUT',
+            activeWrites
+          },409)
+        }
+
+        const lockedSchema = await getSchema(env)
+        if (await schemaSignature(lockedSchema) !== signature) {
+          return json({error:'等待寫入排空期間 D1 Schema 已變更，停止切換。'},409)
+        }
+        const control = await getRestoreControl(env.DB)
+        if (control.activePrefix === newPrefix && control.restoreId === body.restoreId) {
+          return json({ok:true,alreadyCommitted:true,rollbackAvailable:true})
+        }
+
+        const statements:D1PreparedStatement[] = []
+        for (const table of validatedTables) {
+          statements.push(env.DB.prepare('DROP TABLE IF EXISTS '+quoteIdentifier(table.previousName)))
+          if (table.name === 'app_state') {
+            statements.push(env.DB.prepare(
+              'CREATE TABLE '+quoteIdentifier(table.previousName)+' AS SELECT * FROM app_state WHERE '+appStateExportFilter()
+            ).bind(RESTORE_CONTROL_KEY,RESTORE_WRITE_GATE_KEY,RESTORE_WRITE_LEASE_PREFIX.length,RESTORE_WRITE_LEASE_PREFIX))
+            statements.push(env.DB.prepare(
+              'DELETE FROM app_state WHERE '+appStateExportFilter()
+            ).bind(RESTORE_CONTROL_KEY,RESTORE_WRITE_GATE_KEY,RESTORE_WRITE_LEASE_PREFIX.length,RESTORE_WRITE_LEASE_PREFIX))
+          } else {
+            statements.push(env.DB.prepare('CREATE TABLE '+quoteIdentifier(table.previousName)+' AS SELECT * FROM '+quoteIdentifier(table.name)))
+            statements.push(env.DB.prepare('DELETE FROM '+quoteIdentifier(table.name)))
+          }
+          statements.push(env.DB.prepare(
+            'INSERT INTO '+quoteIdentifier(table.name)+' ('+table.columns.map(quoteIdentifier).join(',')+') SELECT '+table.columns.map(quoteIdentifier).join(',')+' FROM '+quoteIdentifier(table.stageName)
+          ))
+        }
+        const nextControl = {
+          activePrefix:newPrefix,
+          rollbackPrefix:control.activePrefix,
+          restoreId:body.restoreId,
+          committedAt:new Date().toISOString()
+        }
         statements.push(env.DB.prepare(
-          'INSERT INTO '+quoteIdentifier(table.name)+' ('+columns.map(quoteIdentifier).join(',')+') SELECT '+columns.map(quoteIdentifier).join(',')+' FROM '+quoteIdentifier(stageName)
-        ))
+          'INSERT INTO app_state(state_key,value_json,updated_at) VALUES(?,?,?) ON CONFLICT(state_key) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at'
+        ).bind(RESTORE_CONTROL_KEY,JSON.stringify(nextControl),Date.now()))
+        await env.DB.batch(statements)
+        return json({ok:true,alreadyCommitted:false,rollbackAvailable:true,activeGeneration:true})
+      } finally {
+        try { await releaseRestoreWriteLock(env.DB,body.restoreId) }
+        catch (error) { console.error('[慢半拍完整備份] Failed to release restore write lock:',error) }
       }
-      const nextControl = {
-        activePrefix:newPrefix,
-        rollbackPrefix:control.activePrefix,
-        restoreId:body.restoreId,
-        committedAt:new Date().toISOString()
-      }
-      statements.push(env.DB.prepare(
-        'INSERT INTO app_state(state_key,value_json,updated_at) VALUES(?,?,?) ON CONFLICT(state_key) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at'
-      ).bind(RESTORE_CONTROL_KEY,JSON.stringify(nextControl),Date.now()))
-      await env.DB.batch(statements)
-      return json({ok:true,alreadyCommitted:false,rollbackAvailable:true,activeGeneration:true})
     }
 
     if (method === 'POST' && action === 'restore-rollback') {
-      const control = await getRestoreControl(env.DB)
-      if (control.rollbackPrefix === null) return json({error:'目前沒有可用的上一版本回滾資料。'},409)
-      const schema = await getSchema(env)
-      const tables = schema.filter(item=>item.type === 'table' && item.name !== 'd1_migrations')
-      const statements:D1PreparedStatement[] = []
-      for (const table of tables) {
-        const previousName = restorePreviousTableName(table.name)
-        if (!await internalTableExists(env,previousName)) return json({error:'上一版本 D1 快照缺失：'+table.name},409)
-        const columns = await getTableColumns(env,table.name)
-        statements.push(env.DB.prepare('DELETE FROM '+quoteIdentifier(table.name)))
+      const rollbackOwner = 'rollback:'+crypto.randomUUID().replace(/-/g,'')
+      if (!await acquireRestoreWriteLock(env.DB,rollbackOwner)) {
+        return json({error:'另一項還原／回滾操作正在進行，請稍後重試。',code:'RESTORE_IN_PROGRESS'},423)
+      }
+      try {
+        const activeWrites = await waitForApplicationWritesToDrain(env)
+        if (activeWrites > 0) {
+          return json({
+            error:'仍有寫入請求尚未完成，為避免資料競態已取消回滾。請稍後重試。',
+            code:'WRITE_DRAIN_TIMEOUT',
+            activeWrites
+          },409)
+        }
+        const control = await getRestoreControl(env.DB)
+        if (control.rollbackPrefix === null) return json({error:'目前沒有可用的上一版本回滾資料。'},409)
+        const schema = await getSchema(env)
+        const tables = schema.filter(item=>item.type === 'table' && item.name !== 'd1_migrations')
+        const statements:D1PreparedStatement[] = []
+        for (const table of tables) {
+          const previousName = restorePreviousTableName(table.name)
+          if (!await internalTableExists(env,previousName)) return json({error:'上一版本 D1 快照缺失：'+table.name},409)
+          const columns = await getTableColumns(env,table.name)
+          if (table.name === 'app_state') {
+            statements.push(env.DB.prepare(
+              'DELETE FROM app_state WHERE '+appStateExportFilter()
+            ).bind(RESTORE_CONTROL_KEY,RESTORE_WRITE_GATE_KEY,RESTORE_WRITE_LEASE_PREFIX.length,RESTORE_WRITE_LEASE_PREFIX))
+          } else {
+            statements.push(env.DB.prepare('DELETE FROM '+quoteIdentifier(table.name)))
+          }
+          statements.push(env.DB.prepare(
+            'INSERT INTO '+quoteIdentifier(table.name)+' ('+columns.map(quoteIdentifier).join(',')+') SELECT '+columns.map(quoteIdentifier).join(',')+' FROM '+quoteIdentifier(previousName)
+          ))
+        }
+        const nextControl = {
+          activePrefix:control.rollbackPrefix,
+          rollbackPrefix:null,
+          restoreId:null,
+          rolledBackAt:new Date().toISOString()
+        }
         statements.push(env.DB.prepare(
-          'INSERT INTO '+quoteIdentifier(table.name)+' ('+columns.map(quoteIdentifier).join(',')+') SELECT '+columns.map(quoteIdentifier).join(',')+' FROM '+quoteIdentifier(previousName)
-        ))
+          'INSERT INTO app_state(state_key,value_json,updated_at) VALUES(?,?,?) ON CONFLICT(state_key) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at'
+        ).bind(RESTORE_CONTROL_KEY,JSON.stringify(nextControl),Date.now()))
+        await env.DB.batch(statements)
+        return json({ok:true,rolledBack:true})
+      } finally {
+        try { await releaseRestoreWriteLock(env.DB,rollbackOwner) }
+        catch (error) { console.error('[慢半拍完整備份] Failed to release rollback write lock:',error) }
       }
-      const nextControl = {
-        activePrefix:control.rollbackPrefix,
-        rollbackPrefix:null,
-        restoreId:null,
-        rolledBackAt:new Date().toISOString()
-      }
-      statements.push(env.DB.prepare(
-        'INSERT INTO app_state(state_key,value_json,updated_at) VALUES(?,?,?) ON CONFLICT(state_key) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at'
-      ).bind(RESTORE_CONTROL_KEY,JSON.stringify(nextControl),Date.now()))
-      await env.DB.batch(statements)
-      return json({ok:true,rolledBack:true})
     }
 
     if (method === 'DELETE' && action === 'restore-stage-cleanup') {
