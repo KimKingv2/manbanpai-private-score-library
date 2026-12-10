@@ -56,7 +56,7 @@ export function buildScoreObjectPrefix(context: ScoreStorageContext): string {
   return `Scores/${typeDirectory}/${displayName}--${shortId(context.scoreId)}`
 }
 
-export function buildMusicXmlObjectKey(fileId: string, context: ScoreStorageContext): string {
+export function buildMusicXmlObjectKey(context: ScoreStorageContext): string {
   return `${buildScoreObjectPrefix(context)}/MusicXML.musicxml`
 }
 
