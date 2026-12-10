@@ -67,7 +67,11 @@ async function isStagingGenerationWritable(env:Env,restoreId:string):Promise<boo
   if (control.activePrefix === prefix || control.rollbackPrefix === prefix) return false
   const cleanup = await env.DB.prepare('SELECT 1 AS present FROM app_state WHERE state_key=?')
     .bind(RESTORE_CLEANUP_PREFIX+restoreId).first<{present:number}>()
-  return Number(cleanup?.present) !== 1
+  if (Number(cleanup?.present) === 1) return false
+  const finalizing = await env.DB.prepare(
+    "SELECT 1 AS present FROM app_state WHERE substr(state_key,1,?)=? AND json_valid(value_json) AND json_extract(value_json,'$.status')='finalizing' LIMIT 1"
+  ).bind(RESTORE_CLEANUP_PREFIX.length,RESTORE_CLEANUP_PREFIX).first<{present:number}>()
+  return Number(finalizing?.present) !== 1
 }
 
 async function getSchema(env:Env):Promise<SchemaRow[]> {
@@ -263,12 +267,26 @@ export const onRequest:PagesFunction<Env> = async ({request,env}) => {
         lockedAt:gate.lockedAt,
         activeWrites:await countActiveRestoreWriteLeases(env.DB)
       }
+      const markerRows = await env.DB.prepare(
+        'SELECT state_key,value_json FROM app_state WHERE substr(state_key,1,?)=?'
+      ).bind(RESTORE_CLEANUP_PREFIX.length,RESTORE_CLEANUP_PREFIX).all<{state_key:string;value_json:string}>()
+      const pendingFinalizations:string[] = []
+      for (const row of markerRows.results || []) {
+        try {
+          const marker = JSON.parse(row.value_json) as {status?:unknown}
+          const restoreId = row.state_key.slice(RESTORE_CLEANUP_PREFIX.length)
+          if (marker.status === 'finalizing' && isRestoreId(restoreId)) pendingFinalizations.push(restoreId)
+        } catch {
+          // Invalid markers are not silently treated as completed work.
+        }
+      }
       return json({
         activeGeneration:!!control.activePrefix,
         activeRestoreId:control.restoreId || null,
         rollbackAvailable:control.rollbackPrefix !== null && rollbackTablesReady,
         committedAt:control.committedAt || null,
         rolledBackAt:control.rolledBackAt || null,
+        pendingFinalizations,
         maintenance
       })
     }
@@ -719,6 +737,7 @@ export const onRequest:PagesFunction<Env> = async ({request,env}) => {
           statements.push(env.DB.prepare(
             'INSERT INTO '+quoteIdentifier(table.name)+' ('+columns.map(quoteIdentifier).join(',')+') SELECT '+columns.map(quoteIdentifier).join(',')+' FROM '+quoteIdentifier(previousName)
           ))
+          statements.push(env.DB.prepare('DROP TABLE IF EXISTS '+quoteIdentifier(previousName)))
         }
         const nextControl = {
           activePrefix:control.rollbackPrefix,
@@ -734,6 +753,158 @@ export const onRequest:PagesFunction<Env> = async ({request,env}) => {
       } finally {
         try { await releaseRestoreWriteLock(env.DB,rollbackOwner) }
         catch (error) { console.error('[慢半拍完整備份] Failed to release rollback write lock:',error) }
+      }
+    }
+
+    if (method === 'POST' && action === 'restore-finalize') {
+      const body = await request.json() as {
+        restoreId?:unknown
+        schemaSignature?:unknown
+        tables?:Array<{name?:unknown;columns?:unknown;rowCount?:unknown}>
+        objects?:Array<{key?:unknown;size?:unknown}>
+      }
+      if (!isRestoreId(body.restoreId)) return json({error:'還原工作識別碼不正確。'},400)
+      const restoreId = body.restoreId
+      const markerKey = RESTORE_CLEANUP_PREFIX+restoreId
+      const owner = 'finalize:'+restoreId
+      if (!await acquireRestoreWriteLock(env.DB,owner)) {
+        return json({error:'另一項還原／清理操作正在進行，請稍後重試。',code:'RESTORE_IN_PROGRESS'},423)
+      }
+      try {
+        const activeWrites = await waitForApplicationWritesToDrain(env)
+        if (activeWrites > 0) {
+          return json({error:'仍有寫入請求尚未完成，為避免資料競態已取消舊資料清理。',code:'WRITE_DRAIN_TIMEOUT',activeWrites},409)
+        }
+        const markerRow = await env.DB.prepare('SELECT value_json FROM app_state WHERE state_key=?')
+          .bind(markerKey).first<{value_json:string}>()
+        let targetPrefix:string | null = null
+        if (!markerRow) {
+          if (!Array.isArray(body.tables) || !Array.isArray(body.objects) || typeof body.schemaSignature !== 'string') {
+            return json({error:'首次完成還原時必須提供 D1 與 R2 完整性摘要。'},400)
+          }
+          const control = await getRestoreControl(env.DB)
+          const newPrefix = stagingStoragePrefix(restoreId)
+          if (control.activePrefix !== newPrefix || control.restoreId !== restoreId || control.rollbackPrefix === null) {
+            return json({error:'目前正式版本與這次還原不符，拒絕清理舊資料。'},409)
+          }
+          const schema = await getSchema(env)
+          if (body.schemaSignature !== await schemaSignature(schema)) {
+            return json({error:'正式 D1 Schema 與還原前驗證結果不同，拒絕清理舊資料。'},409)
+          }
+          const tables = schema.filter(item=>item.type === 'table' && item.name !== 'd1_migrations')
+          const suppliedTables = new Map<string,{columns:string[];rowCount:number}>()
+          for (const raw of body.tables) {
+            if (!isTableName(raw.name) || !Array.isArray(raw.columns) ||
+                !raw.columns.every(column=>typeof column==='string') ||
+                !Number.isSafeInteger(raw.rowCount) || Number(raw.rowCount)<0 ||
+                suppliedTables.has(raw.name)) return json({error:'D1 完整性摘要格式不正確。'},400)
+            suppliedTables.set(raw.name,{columns:raw.columns as string[],rowCount:Number(raw.rowCount)})
+          }
+          if (suppliedTables.size !== tables.length) return json({error:'D1 完整性摘要資料表數量不符。'},409)
+          for (const table of tables) {
+            const expected = suppliedTables.get(table.name)
+            const columns = await getTableColumns(env,table.name)
+            if (!expected || expected.columns.join('|') !== columns.join('|')) {
+              return json({error:'正式 D1 欄位驗證失敗：'+table.name+'。'},409)
+            }
+            let statement = env.DB.prepare('SELECT COUNT(*) AS count FROM '+quoteIdentifier(table.name))
+            if (table.name === 'app_state') {
+              statement = bindAppStateExportFilter(env.DB.prepare(
+                'SELECT COUNT(*) AS count FROM app_state WHERE '+appStateExportFilter()
+              ))
+            }
+            const count = await statement.first<{count:number}>()
+            if ((Number(count?.count)||0) !== expected.rowCount) {
+              return json({error:'正式 D1 資料列數驗證失敗：'+table.name+'。'},409)
+            }
+          }
+          if (body.objects.length > 100000) return json({error:'備份 R2 物件數量超過單次完整性驗證上限。'},413)
+          const expectedObjects = new Map<string,number>()
+          for (const raw of body.objects) {
+            if (!isObjectKey(raw.key) || !Number.isSafeInteger(raw.size) || Number(raw.size)<0 || expectedObjects.has(raw.key)) {
+              return json({error:'R2 完整性摘要格式不正確。'},400)
+            }
+            expectedObjects.set(raw.key,Number(raw.size))
+          }
+          const actualObjects = new Map<string,number>()
+          let cursor:string | undefined
+          let pageCount = 0
+          do {
+            const page = await env.DATA.list({prefix:newPrefix,limit:1000,...(cursor ? {cursor}:{})})
+            for (const object of page.objects || []) {
+              const key = object.key.slice(newPrefix.length)
+              if (actualObjects.has(key)) return json({error:'正式 R2 出現重複物件索引：'+key+'。'},409)
+              actualObjects.set(key,object.size)
+            }
+            if (!page.truncated) break
+            if (!page.cursor || page.cursor === cursor || ++pageCount > 1000) {
+              return json({error:'正式 R2 完整性盤點分頁失敗，拒絕清理舊資料。'},409)
+            }
+            cursor = page.cursor
+          } while (true)
+          if (actualObjects.size !== expectedObjects.size) {
+            return json({error:'正式 R2 物件數量與備份不符，拒絕清理舊資料。'},409)
+          }
+          for (const [key,size] of expectedObjects) {
+            if (actualObjects.get(key) !== size) return json({error:'正式 R2 物件缺失或大小不符：'+key+'。'},409)
+          }
+          targetPrefix = control.rollbackPrefix
+          if (targetPrefix !== '' && !/^__mb_generation\/[a-f0-9]{32}\/$/.test(targetPrefix)) {
+            return json({error:'上一版本儲存前綴格式不正確，拒絕清理。'},409)
+          }
+          if (targetPrefix === control.activePrefix) return json({error:'舊版本指標與正式版本相同，拒絕清理。'},409)
+
+          const statements:D1PreparedStatement[] = []
+          for (const table of tables) {
+            statements.push(env.DB.prepare('DROP TABLE IF EXISTS '+quoteIdentifier(restorePreviousTableName(table.name))))
+            statements.push(env.DB.prepare('DROP TABLE IF EXISTS '+quoteIdentifier(restoreStageTableName(restoreId,table.name))))
+          }
+          const nextControl = {activePrefix:newPrefix,rollbackPrefix:null,restoreId,committedAt:control.committedAt || new Date().toISOString()}
+          statements.push(env.DB.prepare(
+            'INSERT INTO app_state(state_key,value_json,updated_at) VALUES(?,?,?) ON CONFLICT(state_key) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at'
+          ).bind(RESTORE_CONTROL_KEY,JSON.stringify(nextControl),Date.now()))
+          statements.push(env.DB.prepare(
+            'INSERT INTO app_state(state_key,value_json,updated_at) VALUES(?,?,?) ON CONFLICT(state_key) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at'
+          ).bind(markerKey,JSON.stringify({status:'finalizing',targetPrefix,startedAt:new Date().toISOString()}),Date.now()))
+          await env.DB.batch(statements)
+        } else {
+          try {
+            const marker = JSON.parse(markerRow.value_json) as {status?:unknown;targetPrefix?:unknown}
+            if (marker.status === 'complete') return json({ok:true,deleted:0,truncated:false,alreadyFinalized:true})
+            if (marker.status !== 'finalizing' ||
+                !(marker.targetPrefix === null || marker.targetPrefix === '' ||
+                  (typeof marker.targetPrefix === 'string' && /^__mb_generation\/[a-f0-9]{32}\/$/.test(marker.targetPrefix)))) {
+              return json({error:'舊資料清理標記格式不正確，已拒絕執行。'},500)
+            }
+            targetPrefix = marker.targetPrefix as string | null
+          } catch {
+            return json({error:'舊資料清理標記格式不正確，已拒絕執行。'},500)
+          }
+        }
+        if (targetPrefix !== null) {
+          const control = await getRestoreControl(env.DB)
+          if (control.activePrefix === targetPrefix || control.rollbackPrefix === targetPrefix) {
+            return json({error:'待清理的舊版本目前仍被正式或回滾指標引用，拒絕刪除。'},409)
+          }
+        }
+        const cursor = url.searchParams.get('cursor') || undefined
+        const result = targetPrefix === null
+          ? {objects:[],truncated:false,cursor:undefined}
+          : targetPrefix
+            ? await env.DATA.list({prefix:targetPrefix,limit:500,...(cursor ? {cursor}:{})})
+            : await env.DATA.list({limit:500,...(cursor ? {cursor}:{})})
+        const keys = (result.objects || [])
+          .filter(object=>targetPrefix !== '' || !isInternalObjectKey(object.key))
+          .map(object=>object.key)
+        if (keys.length) await env.DATA.delete(keys)
+        if (!result.truncated) {
+          await env.DB.prepare('UPDATE app_state SET value_json=?,updated_at=? WHERE state_key=?')
+            .bind(JSON.stringify({status:'complete',targetPrefix,completedAt:new Date().toISOString()}),Date.now(),markerKey).run()
+        }
+        return json({ok:true,deleted:keys.length,truncated:result.truncated,cursor:result.truncated ? result.cursor : null})
+      } finally {
+        try { await releaseRestoreWriteLock(env.DB,owner) }
+        catch (error) { console.error('[慢半拍完整備份] Failed to release finalization lock:',error) }
       }
     }
 

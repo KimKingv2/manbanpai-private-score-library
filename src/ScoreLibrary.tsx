@@ -973,6 +973,26 @@ export default function ScoreLibrary() {
     }
   }
 
+  async function finishPendingRestoreFinalizations() {
+    const state = await fullBackupJson<{pendingFinalizations?:string[]}>('restore-state')
+    const pending = Array.isArray(state.pendingFinalizations) ? state.pendingFinalizations : []
+    for (const restoreId of pending) {
+      let cursor = ''
+      while (true) {
+        const result = await fullBackupJson<{truncated:boolean;cursor:string|null}>(
+          'restore-finalize',{restoreId,...(cursor ? {cursor}:{})},{
+            method:'POST',
+            headers:{'Content-Type':'application/json'},
+            body:JSON.stringify({restoreId})
+          }
+        )
+        if (!result.truncated) break
+        if (!result.cursor || result.cursor === cursor) throw new Error('舊資料清理分頁游標無效，已保留待續作標記。')
+        cursor = result.cursor
+      }
+    }
+  }
+
   async function exportFullLibraryBackup() {
     const picker = (window as unknown as {showSaveFilePicker?: (options:unknown)=>Promise<{createWritable:()=>Promise<any>}>}).showSaveFilePicker
     if (!picker) {
@@ -994,9 +1014,11 @@ export default function ScoreLibrary() {
     if (!safeToSnapshot) return
 
     setLibraryBusy(true)
-    setLibraryOperationMessage('正在讀取 D1 資料與 R2 全部物件清單…')
+    setLibraryOperationMessage('正在完成前一次還原的舊資料清理…')
     let writable:any = null
     try {
+      await finishPendingRestoreFinalizations()
+      setLibraryOperationMessage('正在讀取 D1 資料與 R2 全部物件清單…')
       const database = await fullBackupJson<FullBackupDatabase>('database-schema')
       const rawObjects = await listFullBackupObjects()
       const objects:FullBackupObject[] = rawObjects.map((item,index)=>({
@@ -1005,7 +1027,7 @@ export default function ScoreLibrary() {
       }))
       const manifest:FullBackupManifest = {
         format:'ManbanpaiFullBackup',
-        version:1,
+        version:2,
         createdAt:new Date().toISOString(),
         schemaSignature:database.schemaSignature,
         databaseTables:database.tables,
@@ -1045,6 +1067,7 @@ export default function ScoreLibrary() {
     let restoreId:string | null = null
     let commitAttempted = false
     let committed = false
+    let finalized = false
     let autoRolledBack = false
 
     const cleanupStage = async (id:string) => {
@@ -1060,15 +1083,19 @@ export default function ScoreLibrary() {
     }
 
     try {
+      setLibraryOperationMessage('正在完成前一次還原的舊資料清理…')
+      await finishPendingRestoreFinalizations()
+      setLibraryOperationMessage('正在檢查完整備份檔…')
       const archive = await parseFullBackupTar(file)
       const manifest = archive.manifest
       const database = archive.database
       const objects = archive.objects
       const databasePages = archive.databasePages
 
-      if (manifest.format !== 'ManbanpaiFullBackup' || manifest.version !== 1) throw new Error('不支援這個完整備份格式或版本。')
+      if (manifest.format !== 'ManbanpaiFullBackup' || (manifest.version !== 1 && manifest.version !== 2)) throw new Error('不支援這個完整備份格式或版本。')
       if (!Array.isArray(manifest.objects) || !Array.isArray(manifest.databaseTables) ||
           manifest.objects.length !== manifest.totals?.objectCount || objects.size !== manifest.objects.length ||
+          manifest.totals.bytes !== manifest.objects.reduce((sum,item)=>sum+(Number(item.size)||0),0) ||
           manifest.databasePageSize !== FULL_BACKUP_D1_PAGE_SIZE) {
         throw new Error('備份 Manifest 與實際 TAR 內容數量不一致，或 D1 分頁版本不相容。')
       }
@@ -1116,7 +1143,7 @@ export default function ScoreLibrary() {
       const requireObject = (key:string,label:string,expectedSize?:number) => {
         const item = objectByKey.get(key)
         if (!item) throw new Error('D1 引用的 R2 檔案未包含在備份中：'+label+'（'+key+'）。')
-        if (typeof expectedSize === 'number' && expectedSize > 0 && item.size !== expectedSize) {
+        if (typeof expectedSize === 'number' && expectedSize >= 0 && item.size !== expectedSize) {
           throw new Error('D1 與 R2 的檔案大小不一致：'+label+'。')
         }
       }
@@ -1163,17 +1190,20 @@ export default function ScoreLibrary() {
         }
       }
 
-      const restoreState = await fullBackupJson<{rollbackAvailable:boolean}>('restore-state')
       const sizeGiB = file.size/(1024*1024*1024)
+      const integrityNotice = manifest.version === 2
+        ? '此備份包含每個 D1／R2 項目的 SHA-256 完整性校驗。\n\n'
+        : '這是舊版 v1 備份，沒有逐項 SHA-256；仍會檢查 TAR 標頭、資料列、物件大小與引用。\n\n'
       const approved = window.confirm(
-        '即將以暫存方式完整還原「慢半拍譜間」\n\n'+
+        '即將以暫存方式完整覆蓋還原「慢半拍譜間」\n\n'+
         '備份日期：'+new Date(manifest.createdAt).toLocaleString()+'\n'+
         'D1 資料表：'+database.tables.length+' 張 · '+manifest.databaseTables.reduce((sum,table)=>sum+table.rowCount,0).toLocaleString()+' 筆\n'+
         'R2 物件：'+manifest.objects.length.toLocaleString()+' 個\n'+
         '備份檔案：'+sizeGiB.toFixed(2)+' GiB\n\n'+
-        '系統會先把檔案上傳到獨立 R2 暫存版本，並把資料寫入 D1 影子表。全部驗證成功後，才用一次 D1 原子交易切換資料與儲存版本。\n\n'+
-        '現有正式資料在切換前不會被覆蓋；切換後會保留上一版本供回滾。暫存期間會暫時增加接近一份備份大小的儲存用量。\n\n'+
-        '請先確認目前正式曲庫已有另一份完整備份，並暫停其他分頁的編輯與上傳。確定繼續嗎？'
+        integrityNotice+
+        '系統會先將全部資料寫入暫存區，驗證 D1／R2 完整性後才切換正式資料。切換後再次核對正式 D1 與 R2；兩邊通過才清理舊資料。\n\n'+
+        '若切換後驗證失敗，系統會自動恢復還原前資料。暫存期間會暫時增加接近一份備份大小的儲存用量。\n\n'+
+        '請先確認目前正式曲庫另有一份可用備份，並暫停其他分頁的新增、編輯與上傳。確定繼續嗎？'
       )
       if (!approved) {
         setLibraryOperationMessage('已取消完整還原，正式曲庫未修改。')
@@ -1273,72 +1303,101 @@ export default function ScoreLibrary() {
       })
       committed = true
 
+      setLibraryOperationMessage('正在核對正式 D1 資料列數…')
       const counts = await fullBackupJson<{tables:Array<{name:string;count:number}>}>('database-counts')
       const mismatched = manifest.databaseTables.filter(table=>counts.tables.find(item=>item.name===table.name)?.count !== table.rowCount)
       if (mismatched.length) {
-        await fullBackupJson('restore-rollback',{},{
-          method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({})
-        })
-        autoRolledBack = true
-        throw new Error('切換後 D1 資料列數核對不符，系統已自動回滾上一版本：'+mismatched.map(table=>table.name).join('、'))
+        throw new Error('切換後 D1 資料列數核對不符：'+mismatched.map(table=>table.name).join('、'))
       }
-      setLibraryOperationMessage(
-        '完整還原成功。D1 與 R2 已切換到新版本，上一版本仍保留，可使用「回滾上次還原」恢復。正在重新載入曲庫…'
-      )
+
+      setLibraryOperationMessage('D1 筆數通過，正在逐頁核對正式 R2 物件清單與大小…')
+      const actualObjects = await listFullBackupObjects()
+      const expectedObjects = new Map(manifest.objects.map(item=>[item.key,item.size]))
+      const actualKeys = new Set<string>()
+      for (const item of actualObjects) {
+        if (actualKeys.has(item.key) || expectedObjects.get(item.key) !== item.size) {
+          throw new Error('切換後 R2 物件缺失、重複或大小不符：'+item.key+'。')
+        }
+        actualKeys.add(item.key)
+      }
+      if (actualObjects.length !== manifest.objects.length || actualKeys.size !== expectedObjects.size) {
+        throw new Error('切換後 R2 物件總數與備份不符。')
+      }
+
+      setLibraryOperationMessage('D1／R2 完整性核對通過，正在清理舊資料…')
+      let cleanupCursor = ''
+      let cleanupPageCount = 0
+      let firstFinalizeRequest = true
+      while (true) {
+        const finalizeBody:any = {restoreId}
+        if (firstFinalizeRequest) {
+          finalizeBody.schemaSignature = manifest.schemaSignature
+          finalizeBody.tables = manifest.databaseTables.map(table=>({
+            name:table.name,columns:table.columns,rowCount:table.rowCount
+          }))
+          finalizeBody.objects = manifest.objects.map(item=>({key:item.key,size:item.size}))
+        }
+        const result = await fullBackupJson<{truncated:boolean;cursor:string|null}>(
+          'restore-finalize',{restoreId,...(cleanupCursor ? {cursor:cleanupCursor}:{})},{
+            method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(finalizeBody)
+          }
+        )
+        if (!result.truncated) break
+        if (!result.cursor || result.cursor === cleanupCursor) {
+          throw new Error('舊資料清理分頁游標無效，已保留可續作標記。')
+        }
+        cleanupCursor = result.cursor
+        cleanupPageCount++
+        firstFinalizeRequest = false
+        setLibraryOperationMessage('新資料驗證已通過，正在清理舊資料：已完成 '+cleanupPageCount+' 批…')
+      }
+      finalized = true
+      setLibraryOperationMessage('完整還原成功：D1／R2 前後完整性核對均通過，舊資料已清理。正在重新載入曲庫…')
       window.setTimeout(()=>window.location.reload(),900)
     } catch (error) {
       const message = error instanceof Error ? error.message : '完整還原失敗。'
+      let restoreState:{activeRestoreId:string|null;rollbackAvailable:boolean;pendingFinalizations?:string[]} | null = null
       if (commitAttempted && restoreId && !committed && !autoRolledBack) {
         try {
-          const state = await fullBackupJson<{activeRestoreId:string|null}>('restore-state')
-          committed = state.activeRestoreId === restoreId
+          restoreState = await fullBackupJson('restore-state')
+          committed = restoreState.activeRestoreId === restoreId
         } catch {
-          setLibraryOperationMessage('還原切換結果暫時無法確認。正式資料未主動清理；請重新整理頁面查看版本狀態，勿再次啟動還原。錯誤：'+message)
+          setLibraryOperationMessage('還原切換結果暫時無法確認。系統沒有刪除任何正式資料；請重新整理頁面查看狀態，勿重複啟動還原。錯誤：'+message)
           return
         }
       }
-      if (restoreId && !committed) {
+      if (committed && restoreId && !finalized) {
+        if (!restoreState) {
+          try {
+            restoreState = await fullBackupJson('restore-state')
+          } catch {
+            setLibraryOperationMessage('新版本已切換，但清理狀態暫時無法確認。系統保留了待續作標記，沒有繼續刪除資料。錯誤：'+message)
+            return
+          }
+        }
+        if (restoreState.pendingFinalizations?.includes(restoreId)) {
+          setLibraryOperationMessage('D1／R2 已完成驗證並切換；舊資料清理尚未完成，系統已保存續作標記。下一次備份或還原會先自動接續清理。錯誤：'+message)
+        } else if (restoreState.rollbackAvailable) {
+          try {
+            await fullBackupJson('restore-rollback',{},{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({})})
+            autoRolledBack = true
+            committed = false
+            await cleanupStage(restoreId).catch(()=>undefined)
+            setLibraryOperationMessage('新版本驗收失敗，系統已自動恢復還原前資料；暫存版本已嘗試清理。原因：'+message)
+          } catch (rollbackError) {
+            setLibraryOperationMessage('新版本驗收失敗，但自動恢復舊資料時遇到錯誤。為保護資料，系統沒有清理任何版本。請停止編輯並查看管理頁狀態。原錯誤：'+message+'；恢復錯誤：'+(rollbackError instanceof Error ? rollbackError.message : '未知錯誤'))
+          }
+        } else {
+          setLibraryOperationMessage('還原已完成切換且舊版本指標已清除，但回應中斷。請重新整理頁面確認曲庫；系統不會再清理正式資料。')
+        }
+      } else if (restoreId && !committed) {
         await cleanupStage(restoreId).catch(()=>undefined)
-        setLibraryOperationMessage('完整還原未完成：'+message+'。切換尚未發生，正式曲庫仍保持原樣；已嘗試清理暫存資料。')
+        setLibraryOperationMessage('完整還原未完成：'+message+'。切換尚未發生，正式曲庫保持原樣；已嘗試清理暫存資料。')
       } else if (autoRolledBack) {
-        setLibraryOperationMessage('完整還原已自動回滾：'+message+'。正式曲庫已恢復到還原前版本。')
-      } else if (committed) {
-        setLibraryOperationMessage('新版本已切換，但後續核對遇到問題：'+message+'。上一版本仍保留，請使用「回滾上次還原」恢復。')
+        setLibraryOperationMessage('完整還原已自動恢復還原前資料。')
       } else {
         setLibraryOperationMessage('完整還原失敗：'+message+'。正式曲庫未修改。')
       }
-    } finally {
-      setLibraryBusy(false)
-    }
-  }
-
-  async function rollbackLastFullLibraryRestore() {
-    if (libraryBusy) return
-    setLibraryBusy(true)
-    setLibraryOperationMessage('正在檢查上一版本…')
-    try {
-      const state = await fullBackupJson<{rollbackAvailable:boolean;committedAt:string|null}>('restore-state')
-      if (!state.rollbackAvailable) {
-        setLibraryOperationMessage('目前沒有可用的上一版本回滾資料。')
-        return
-      }
-      const when = state.committedAt ? new Date(state.committedAt).toLocaleString() : '最近一次還原'
-      const approved = window.confirm(
-        '即將回滾到完整還原之前的上一版本。\n\n'+
-        '原切換時間：'+when+'\n\n'+
-        '目前正在使用的新版本會被替換；回滾前請先確認沒有需要保留的新修改。確定回滾嗎？'
-      )
-      if (!approved) {
-        setLibraryOperationMessage('已取消回滾，正式曲庫未修改。')
-        return
-      }
-      await fullBackupJson('restore-rollback',{},{
-        method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({})
-      })
-      setLibraryOperationMessage('已回滾到上一版本，正在重新載入曲庫…')
-      window.setTimeout(()=>window.location.reload(),900)
-    } catch (error) {
-      setLibraryOperationMessage(error instanceof Error ? '回滾失敗：'+error.message : '回滾失敗。')
     } finally {
       setLibraryBusy(false)
     }
@@ -1893,12 +1952,7 @@ export default function ScoreLibrary() {
             {isAdmin ? <>
               <button type="button" className="score-library-button" disabled={libraryBusy} onClick={() => setBatchTypePickerOpen(true)}>批次匯入四件套</button>
               <button type="button" className="score-library-button" disabled={libraryBusy} onClick={exportFullLibraryBackup}>完整備份</button>
-              <button type="button" className="score-library-button" disabled={libraryBusy} onClick={() => fullBackupInputRef.current?.click()}>完整還原</button>
-              <button type="button" className="score-library-button" disabled={libraryBusy} onClick={rollbackLastFullLibraryRestore}>回滾上次還原</button>
-              <button type="button" className="score-library-button" disabled={libraryBusy || generationInventoryBusy} onClick={() => {
-                setGenerationInventoryOpen(value => !value)
-                if (!generationInventoryOpen) void refreshGenerationInventory()
-              }}>Generation 乾跑盤點</button>
+              <button type="button" className="score-library-button" disabled={libraryBusy} onClick={() => fullBackupInputRef.current?.click()}>覆蓋還原</button>
               <button type="button" className="score-library-button" disabled={libraryBusy} onClick={exportLibraryBackup}>JSON 匯出</button>
               <button type="button" className="score-library-button" disabled={libraryBusy} onClick={() => backupInputRef.current?.click()}>JSON 匯入</button>
               <button type="button" className="score-library-button" onClick={() => { void openNoticeManager() }}>朋友訪問管理</button>
@@ -1916,108 +1970,6 @@ export default function ScoreLibrary() {
         <input ref={mp3FileInputRef} type="file" accept={ASSET_KIND_CONFIG.mp3.accept} hidden onChange={(event) => { void handleAssetFile('mp3', event.currentTarget.files?.[0]); event.currentTarget.value = '' }} />
         <input ref={midiFileInputRef} type="file" accept={ASSET_KIND_CONFIG.midi.accept} hidden onChange={(event) => { void handleAssetFile('midi', event.currentTarget.files?.[0]); event.currentTarget.value = '' }} />
         <input ref={coverImageInputRef} type="file" accept=".jpg,.jpeg,.png,.webp,.gif,image/jpeg,image/png,image/webp,image/gif" hidden onChange={(event) => { handleCoverImageFile(event.currentTarget.files?.[0]); event.currentTarget.value = '' }} />
-
-        {isAdmin && generationInventoryOpen && (
-          <section aria-label="Generation 乾跑盤點報告" style={{margin:'0 0 16px',padding:'18px',border:'1px solid rgba(186,165,231,.24)',borderRadius:16,background:'rgba(25,19,39,.92)',color:'#e8e1f4',boxShadow:'0 12px 36px rgba(8,5,18,.2)'}}>
-            <div style={{display:'flex',alignItems:'center',justifyContent:'space-between',gap:12,flexWrap:'wrap'}}>
-              <div>
-                <div style={{fontSize:15,fontWeight:800,letterSpacing:'.2px'}}>Generation 管理 · 只讀乾跑</div>
-                <div style={{marginTop:4,fontSize:11,color:'#a99dbb'}}>只盤點 R2 與 D1，不會建立、修改或刪除任何資料。</div>
-              </div>
-              <div style={{display:'flex',gap:8,flexWrap:'wrap'}}>
-                <button type="button" className="score-library-button" disabled={generationInventoryBusy || libraryBusy} onClick={() => { void refreshGenerationInventory() }}>
-                  {generationInventoryBusy ? '正在盤點…' : '重新盤點'}
-                </button>
-                <button type="button" className="score-library-button" onClick={() => setGenerationInventoryOpen(false)}>收起</button>
-              </div>
-            </div>
-            {generationInventoryBusy && <p role="status" style={{margin:'14px 0 0',fontSize:12,color:'#c7b9df'}}>正在逐頁掃描 R2 物件並核對 D1 還原狀態…</p>}
-            {generationInventoryError && <p role="alert" style={{margin:'14px 0 0',fontSize:12,color:'#ffc5bd'}}>{generationInventoryError}</p>}
-            {generationInventory && (
-              <div style={{marginTop:14}}>
-                <div style={{display:'flex',gap:8,flexWrap:'wrap',fontSize:11,color:'#cbbfe0'}}>
-                  <span>掃描 {generationInventory.objectsScanned.toLocaleString()} 個 R2 物件</span>
-                  <span>·</span><span>{generationInventory.pageCount} 頁</span>
-                  <span>·</span><span>{generationInventory.generations.length} 個 Generation／候選紀錄</span>
-                  <span>·</span><span>報告時間 {new Date(generationInventory.scannedAt).toLocaleString()}</span>
-                </div>
-                <div style={{display:'flex',gap:14,flexWrap:'wrap',marginTop:10,fontSize:12}}>
-                  <span>Generation Active：{generationInventory.generations.filter(item=>item.status==='active').length}</span>
-                  <span>Generation Rollback：{generationInventory.generations.filter(item=>item.status==='rollback').length}</span>
-                  <span>暫存／清理：{generationInventory.generations.filter(item=>item.status==='staging'||item.status==='cleanup').length}</span>
-                  <span>待確認：{generationInventory.generations.filter(item=>item.status==='review').length}</span>
-                  <span>Orphan 候選：{generationInventory.generations.filter(item=>item.status==='orphan-candidate').length}</span>
-                </div>
-                <div style={{marginTop:12,paddingTop:12,borderTop:'1px solid rgba(186,165,231,.16)',fontSize:12,lineHeight:1.8}}>
-                  <div><strong>Active 指標：</strong>{
-                    generationInventory.state.active?.kind === 'legacy-root' ? '舊根目錄' :
-                    generationInventory.state.active?.kind === 'generation' ? 'Generation '+generationInventory.state.active.restoreId :
-                    generationInventory.state.active?.kind === 'unknown' ? '格式未知，需人工確認' : '未設定'
-                  }</div>
-                  <div><strong>Rollback 指標：</strong>{
-                    generationInventory.state.rollback?.kind === 'legacy-root' ? '舊根目錄' :
-                    generationInventory.state.rollback?.kind === 'generation' ? 'Generation '+generationInventory.state.rollback.restoreId :
-                    generationInventory.state.rollback?.kind === 'unknown' ? '格式未知，需人工確認' : '無回滾版本'
-                  }</div>
-                  <div><strong>舊根目錄資料：</strong>{generationInventory.legacyObjects.objectCount.toLocaleString()} 件 · {formatGenerationBytes(generationInventory.legacyObjects.bytes)} · {
-                    [generationInventory.state.active?.kind === 'legacy-root' ? 'Active' : '',generationInventory.state.rollback?.kind === 'legacy-root' ? 'Rollback' : ''].filter(Boolean).join('／') || '未納入 generation 指標，僅列示、不作清理候選'
-                  }</div>
-                  <div><strong>D1 回滾快照：</strong>{generationInventory.state.rollbackSnapshot.existingTables} / {generationInventory.state.rollbackSnapshot.requiredTables} 張 previous tables · {
-                    generationInventory.state.rollback
-                      ? generationInventory.state.rollbackSnapshot.ready
-                        ? '回滾快照齊備'
-                        : '警告：存在 Rollback 指標，但 previous tables 不完整，請勿清理並人工檢查'
-                      : generationInventory.state.rollbackSnapshot.existingTables === 0
-                        ? '尚無回滾指標，未建立 previous 快照（初始狀態）'
-                        : '目前無回滾指標，但有 previous tables 殘留，待人工確認'
-                  }</div>
-                  <div><strong>維護狀態：</strong>{generationInventory.state.maintenance.locked ? '維護鎖已開啟' : '維護鎖未開啟'} · 活躍寫入 {generationInventory.state.maintenance.activeWrites}</div>
-                  <div><strong>保留政策：</strong>尚未設定保留份數或天數；本報告只列出候選，不會刪除。</div>
-                </div>
-                {(generationInventory.state.maintenance.locked || generationInventory.state.maintenance.activeWrites > 0) && (
-                  <p style={{margin:'10px 0',color:'#f2d19a',fontSize:12}}>盤點時偵測到還原維護鎖或活躍寫入，R2／D1 並非同一個原子快照。請等操作結束後重新盤點，不要據此清理。</p>
-                )}
-                {generationInventory.generations.length === 0 ? (
-                  <p style={{margin:'12px 0 0',fontSize:12,color:'#b8abc9'}}>目前沒有找到已建立的 generation 版本資料夾或 D1 暫存紀錄。</p>
-                ) : (
-                  <div style={{display:'grid',gap:8,marginTop:12}}>
-                    {generationInventory.generations.map(item=>{
-                      const statusLabel = item.status === 'active' ? 'Active · 正式使用' :
-                        item.status === 'rollback' ? 'Rollback · 回滾保留' :
-                        item.status === 'staging' ? 'Staging · 有未完成 Multipart' :
-                        item.status === 'cleanup' ? 'Cleanup · 清理進行中' :
-                        item.status === 'orphan-candidate' ? 'Orphan 候選 · 未找到指標或暫存依據' :
-                        '待人工確認 · 不可自動清理'
-                      return (
-                        <div key={item.restoreId} style={{display:'flex',alignItems:'flex-start',justifyContent:'space-between',gap:12,flexWrap:'wrap',padding:'10px 12px',border:'1px solid rgba(186,165,231,.14)',borderRadius:10,background:'rgba(255,255,255,.025)'}}>
-                          <div style={{minWidth:180,flex:'1 1 240px'}}>
-                            <div style={{fontSize:12,fontWeight:750}}>{statusLabel}</div>
-                            <code style={{display:'block',marginTop:4,fontSize:10,color:'#b6a8d0',overflowWrap:'anywhere'}}>{item.restoreId}</code>
-                          </div>
-                          <div style={{display:'flex',gap:14,flexWrap:'wrap',fontSize:11,color:'#cbbfe0'}}>
-                            <span>R2 {item.objectCount.toLocaleString()} 件 · {formatGenerationBytes(item.bytes)}</span>
-                            <span title={item.stageTableNames.join(', ')}>D1 暫存 {item.stageTableCount} 張</span>
-                            <span>Multipart {item.pendingMultipartCount}</span>
-                            <span>物件時間 {item.oldestUploadedAt ? new Date(item.oldestUploadedAt).toLocaleString() : '未知'} ～ {item.newestUploadedAt ? new Date(item.newestUploadedAt).toLocaleString() : '未知'}</span>
-                          </div>
-                        </div>
-                      )
-                    })}
-                  </div>
-                )}
-                {generationInventory.invalidReservedObjects.objectCount > 0 && (
-                  <p style={{margin:'10px 0 0',fontSize:12,color:'#f2d19a'}}>另有 {generationInventory.invalidReservedObjects.objectCount} 件格式不符的保留前綴物件（{formatGenerationBytes(generationInventory.invalidReservedObjects.bytes)}），列為異常，不列入候選。</p>
-                )}
-                {generationInventory.state.cleanup.length > 0 && (
-                  <div style={{marginTop:12,fontSize:11,color:'#a99dbb',lineHeight:1.7}}>
-                    清理標記：{generationInventory.state.cleanup.map(item=>item.restoreId.slice(0,8)+'… '+item.status).join('；')}
-                  </div>
-                )}
-                <p style={{margin:'12px 0 0',fontSize:11,color:'#a99dbb',lineHeight:1.7}}>盤點不是 D1／R2 的跨服務原子快照；若盤點期間有人編輯、上傳、還原或回滾，請等操作結束後重新盤點。Orphan 候選仍不是刪除授權。舊版還原留下的 D1 暫存表若沒有建立時間標記，會列為待人工確認；實際清理前仍須核對備份、回滾需求及完整的還原狀態。</p>
-              </div>
-            )}
-          </section>
-        )}
 
         <div className="score-library-layout">
           <aside className="score-library-panel">
