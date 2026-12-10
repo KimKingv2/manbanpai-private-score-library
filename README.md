@@ -120,6 +120,20 @@ GitHub Actions 工作流程位於 `.github/workflows/pages-deployment.yml`。當
 
 專案使用的鋼琴與吉他取樣音源具有各自的來源與授權條件。請保留 [`AUDIO_ATTRIBUTION.md`](./AUDIO_ATTRIBUTION.md) 中的資訊；若重新散布相關音源，也請遵守其授權要求。
 
+## 完整備份與還原
+
+管理員頁面提供兩組資料操作：
+
+- **完整備份：** 下載單一 `.tar` 封存檔，包含 D1 應用資料表、R2 Bucket 中全部物件的原始 bytes、Object Key、HTTP Metadata 與 Custom Metadata。
+- **完整還原：** 選取先前的完整 TAR，先檢查備份版本、D1 Schema、資料列數及 R2 物件清單，再依序還原 R2、D1，最後刪除備份內不存在的多餘 R2 物件。
+- **JSON 匯出／匯入：** 舊版相容功能保留；JSON 只含曲目資料與可嵌入的 MusicXML，不含 PDF／MP3／MIDI 二進位檔，不是完整備份。
+
+完整備份使用瀏覽器 File System Access API 直接串流寫入使用者選擇的檔案，不把整個 R2 Bucket 讀入記憶體；完整還原從 TAR 逐件讀取。大物件使用 R2 Multipart Upload，避免一次性請求超過 Cloudflare Free／Pro 的 100 MB 入站請求大小限制。此功能目前需要支援 File System Access API 的桌面 Chrome／Edge。
+
+還原只接受與目前網站 D1 Schema 完全相同的備份版本；不會替空白 D1 自動建立／遷移 Schema。還原過程不是 D1 與 R2 的跨服務原子交易：若 R2 上傳中斷，D1 尚未開始清除，但部分 R2 物件可能已更新；若 D1 重建中斷，資料列可能只還原一部分。遇到中斷時不要繼續編輯，使用同一份完整備份重新執行還原。每次重大操作前應先下載目前狀態的完整備份。
+
+TAR 檔本身未加密，內含私人曲譜、音源、封面與應用設定資料；請保存在私人磁碟，並避免上傳到公開檔案分享空間。Cloudflare Pages Secrets、密碼、API Token、R2 Access Key 等憑證不會匯出。
+
 ## 備份與資料維護
 
 - 進行曲庫批次匯入、結構調整或其他大量操作前，先匯出一份備份。
