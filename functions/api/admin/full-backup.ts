@@ -273,6 +273,122 @@ export const onRequest:PagesFunction<Env> = async ({request,env}) => {
       })
     }
 
+    if (method === 'GET' && action === 'generation-inventory') {
+      // Read-only inventory: never mutates D1 or R2. The browser aggregates
+      // object summaries across R2 cursors so large buckets remain pageable.
+      const control = await getRestoreControl(env.DB)
+      const cursor = url.searchParams.get('cursor') || undefined
+      const [objectPage,tableResult,markerResult,baseTables] = await Promise.all([
+        env.DATA.list({limit:1000,...(cursor ? {cursor}:{})}),
+        env.DB.prepare("SELECT name FROM sqlite_master WHERE type='table'").all<{name:string}>(),
+        env.DB.prepare(
+          'SELECT state_key,value_json FROM app_state WHERE substr(state_key,1,?)=? OR substr(state_key,1,?)=?'
+        ).bind(
+          RESTORE_CLEANUP_PREFIX.length,RESTORE_CLEANUP_PREFIX,
+          RESTORE_MULTIPART_PREFIX.length,RESTORE_MULTIPART_PREFIX
+        ).all<{state_key:string;value_json:string}>(),
+        applicationTables(env)
+      ])
+
+      type ObjectSummary = {restoreId:string;objectCount:number;bytes:number;oldestUploadedAt:string|null;newestUploadedAt:string|null}
+      const generations = new Map<string,ObjectSummary>()
+      const legacyObjects = {objectCount:0,bytes:0,oldestUploadedAt:null as string|null,newestUploadedAt:null as string|null}
+      const invalidReservedObjects = {objectCount:0,bytes:0}
+      const updateTimeRange = (target:{oldestUploadedAt:string|null;newestUploadedAt:string|null},uploadedAt:string|null) => {
+        if (!uploadedAt || !Number.isFinite(Date.parse(uploadedAt))) return
+        if (!target.oldestUploadedAt || Date.parse(uploadedAt) < Date.parse(target.oldestUploadedAt)) target.oldestUploadedAt = uploadedAt
+        if (!target.newestUploadedAt || Date.parse(uploadedAt) > Date.parse(target.newestUploadedAt)) target.newestUploadedAt = uploadedAt
+      }
+      for (const object of objectPage.objects || []) {
+        const size = Math.max(0,Number(object.size) || 0)
+        const uploadedAt = object.uploaded instanceof Date && Number.isFinite(object.uploaded.getTime())
+          ? object.uploaded.toISOString()
+          : null
+        if (object.key.startsWith(RESTORE_OBJECT_ROOT)) {
+          const match = object.key.match(/^__mb_generation\/([a-f0-9]{32})\/.+$/)
+          if (!match) {
+            invalidReservedObjects.objectCount++
+            invalidReservedObjects.bytes += size
+            continue
+          }
+          let summary = generations.get(match[1])
+          if (!summary) {
+            summary = {restoreId:match[1],objectCount:0,bytes:0,oldestUploadedAt:null,newestUploadedAt:null}
+            generations.set(match[1],summary)
+          }
+          summary.objectCount++
+          summary.bytes += size
+          updateTimeRange(summary,uploadedAt)
+        } else {
+          legacyObjects.objectCount++
+          legacyObjects.bytes += size
+          updateTimeRange(legacyObjects,uploadedAt)
+        }
+      }
+
+      const tableNames = (tableResult.results || []).map(row=>String(row.name))
+      const stageTables = new Map<string,string[]>()
+      for (const name of tableNames) {
+        const match = name.match(/^__mb_restore_stage_([a-f0-9]{32})_[A-Za-z_][A-Za-z0-9_]{0,62}$/)
+        if (!match) continue
+        const names = stageTables.get(match[1]) || []
+        names.push(name.slice(('__mb_restore_stage_'+match[1]+'_').length))
+        stageTables.set(match[1],names)
+      }
+      const previousTableCount = tableNames.filter(name=>/^__mb_restore_previous_[A-Za-z_][A-Za-z0-9_]{0,62}$/.test(name)).length
+
+      const cleanup = new Map<string,{restoreId:string;status:string;startedAt:string|null;completedAt:string|null}>()
+      const pendingMultipart = new Map<string,number>()
+      for (const row of markerResult.results || []) {
+        if (row.state_key.startsWith(RESTORE_CLEANUP_PREFIX)) {
+          const restoreId = row.state_key.slice(RESTORE_CLEANUP_PREFIX.length)
+          if (!isRestoreId(restoreId)) continue
+          try {
+            const marker = JSON.parse(row.value_json) as {status?:unknown;startedAt?:unknown;completedAt?:unknown}
+            cleanup.set(restoreId,{
+              restoreId,
+              status:typeof marker.status === 'string' ? marker.status : 'unknown',
+              startedAt:typeof marker.startedAt === 'string' ? marker.startedAt : null,
+              completedAt:typeof marker.completedAt === 'string' ? marker.completedAt : null
+            })
+          } catch {
+            cleanup.set(restoreId,{restoreId,status:'invalid',startedAt:null,completedAt:null})
+          }
+        } else if (row.state_key.startsWith(RESTORE_MULTIPART_PREFIX)) {
+          const suffix = row.state_key.slice(RESTORE_MULTIPART_PREFIX.length)
+          const match = suffix.match(/^([a-f0-9]{32}):/)
+          if (!match) continue
+          pendingMultipart.set(match[1],(pendingMultipart.get(match[1]) || 0)+1)
+        }
+      }
+
+      const locationForPrefix = (prefix:string|null) => {
+        if (prefix === null) return null
+        if (prefix === '') return {kind:'legacy-root' as const}
+        const match = prefix.match(/^__mb_generation\/([a-f0-9]{32})\/$/)
+        return match ? {kind:'generation' as const,restoreId:match[1]} : {kind:'unknown' as const}
+      }
+      const gate = await getRestoreWriteGate(env.DB)
+      const activeWrites = await countActiveRestoreWriteLeases(env.DB)
+      return json({
+        generations:Array.from(generations.values()),
+        legacyObjects,
+        invalidReservedObjects,
+        objectsScanned:(objectPage.objects || []).length,
+        state:{
+          active:locationForPrefix(control.activePrefix),
+          rollback:locationForPrefix(control.rollbackPrefix),
+          stageTables:Array.from(stageTables.entries()).map(([restoreId,names])=>({restoreId,tableCount:names.length,tableNames:names.sort()})),
+          cleanup:Array.from(cleanup.values()),
+          pendingMultipart:Array.from(pendingMultipart.entries()).map(([restoreId,count])=>({restoreId,count})),
+          maintenance:{locked:gate.locked,lockedAt:gate.lockedAt,activeWrites},
+          rollbackSnapshot:{requiredTables:baseTables.length,existingTables:previousTableCount,ready:baseTables.length>0 && previousTableCount===baseTables.length}
+        },
+        truncated:objectPage.truncated,
+        cursor:objectPage.truncated ? objectPage.cursor : null
+      })
+    }
+
     if (method === 'POST' && action === 'restore-stage-init') {
       const body = await request.json() as {restoreId?:unknown;schemaSignature?:unknown}
       if (!isRestoreId(body.restoreId)) return json({error:'還原工作識別碼不正確。'},400)
