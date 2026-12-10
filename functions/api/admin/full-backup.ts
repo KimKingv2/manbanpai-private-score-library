@@ -77,7 +77,34 @@ export const onRequest:PagesFunction<Env> = async ({request,env}) => {
   try {
     if (method === 'GET' && action === 'database-schema') {
       const schema = await getSchema(env)
-      return json({schemaSignature:await schemaSignature(schema),schema})
+      const tables = []
+      for (const table of schema.filter(item=>item.type === 'table' && item.name !== 'd1_migrations')) {
+        if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(table.name)) throw new Error('資料表名稱包含不支援的字元。')
+        const quoted = quoteIdentifier(table.name)
+        const columnResult = await env.DB.prepare('PRAGMA table_info('+quoted+')').all<{name:string}>()
+        const columns = (columnResult.results || []).map(column=>String(column.name))
+        const countResult = await env.DB.prepare('SELECT COUNT(*) AS count FROM '+quoted).first<{count:number}>()
+        const rowCount = Number(countResult?.count) || 0
+        tables.push({name:table.name,columns,rowCount,pageCount:Math.ceil(rowCount/10)})
+      }
+      return json({schemaSignature:await schemaSignature(schema),schema,tables,pageSize:10})
+    }
+
+    if (method === 'GET' && action === 'database-table') {
+      const tableName = url.searchParams.get('table') || ''
+      const offset = Number(url.searchParams.get('offset') || 0)
+      const limit = Number(url.searchParams.get('limit') || 10)
+      if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(tableName) ||
+          !Number.isSafeInteger(offset) || offset < 0 || limit !== 10) {
+        return json({error:'D1 分頁讀取參數不正確。'},400)
+      }
+      if (tableName === 'd1_migrations') return json({error:'不匯出 Wrangler 管理的 Migration 歷史。'},403)
+      const schema = await getSchema(env)
+      if (!schema.some(item=>item.type === 'table' && item.name === tableName)) return json({error:'找不到備份資料表。'},404)
+      const quoted = quoteIdentifier(tableName)
+      const result = await env.DB.prepare('SELECT * FROM '+quoted+' ORDER BY rowid LIMIT ? OFFSET ?')
+        .bind(limit,offset).all<Record<string,unknown>>()
+      return json({rows:result.results || []})
     }
 
     if (method === 'GET' && action === 'database-counts') {
@@ -88,21 +115,6 @@ export const onRequest:PagesFunction<Env> = async ({request,env}) => {
         tables.push({name:table.name,count:Number(result?.count) || 0})
       }
       return json({tables})
-    }
-
-    if (method === 'GET' && action === 'database') {
-      const schema = await getSchema(env)
-      const tables = schema.filter(item=>item.type === 'table' && item.name !== 'd1_migrations')
-      const snapshots = []
-      for (const table of tables) {
-        if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(table.name)) throw new Error('資料表名稱包含不支援的字元。')
-        const quoted = quoteIdentifier(table.name)
-        const columnResult = await env.DB.prepare(`PRAGMA table_info(${quoted})`).all<{name:string}>()
-        const columns = (columnResult.results || []).map(column=>String(column.name))
-        const rowResult = await env.DB.prepare(`SELECT * FROM ${quoted}`).all<Record<string,unknown>>()
-        snapshots.push({name:table.name,columns,rows:rowResult.results || []})
-      }
-      return json({schema,schemaSignature:await schemaSignature(schema),tables:snapshots})
     }
 
     if (method === 'GET' && action === 'objects') {
