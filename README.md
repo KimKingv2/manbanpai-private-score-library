@@ -120,6 +120,31 @@ GitHub Actions 工作流程位於 `.github/workflows/pages-deployment.yml`。當
 
 專案使用的鋼琴與吉他取樣音源具有各自的來源與授權條件。請保留 [`AUDIO_ATTRIBUTION.md`](./AUDIO_ATTRIBUTION.md) 中的資訊；若重新散布相關音源，也請遵守其授權要求。
 
+## R2 物件命名與舊資料相容
+
+新上傳的曲譜檔案會使用可讀的目錄名稱，而不是直接把完整 UUID 當作物件名稱：
+
+```text
+Scores/
+└── Piano/
+    └── 夢中的婚禮 - 理查德克萊德曼--a1b2c3d4/
+        ├── MusicXML.musicxml
+        ├── PDF.pdf
+        ├── Audio.mp3
+        └── MIDI.mid
+
+Covers/
+└── 封面原始檔名--e5f6a7b8.webp
+```
+
+- 曲譜目錄由譜型、曲名、作者及 8 位短識別碼組成；吉他彈唱與吉他指彈分開存放。
+- 完整 `scoreId` 仍是 D1 中的內部穩定識別碼，不依賴曲名，也不因改名而改變。
+- MusicXML 的實際 R2 key 記錄在 `score_files.object_key`；PDF／MP3／MIDI 的 key 記錄在 `app_state` 的附件 Metadata；封面 key 記錄在封面 Metadata。
+- 物件路徑採用經清理的 Unicode 曲名／作者，不允許路徑分隔符或控制字元；短碼用於降低同名衝突。
+- 更新曲名、作者或譜型並儲存時，MusicXML 會依最新資料重新命名；既有 PDF／MP3／MIDI 由 Pages Function 在 R2 端串流搬移，不要求瀏覽器下載後重傳。
+- 舊版物件不會在部署時批次搬動。讀取與刪除優先使用 D1／Metadata 中保存的 `object_key`；沒有該欄位的舊附件和封面仍回退到原有路徑。曲譜編輯儲存時才逐步整理舊曲譜附件。
+- 封面屬共用資源，保留上傳原始檔名並加短碼，不綁定單一曲目。
+
 ## 備份與資料維護
 
 - 進行曲庫批次匯入、結構調整或其他大量操作前，先匯出一份備份。
