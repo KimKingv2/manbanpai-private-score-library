@@ -3,8 +3,8 @@ export const RESTORE_WRITE_GATE_KEY = '__manbanpai_restore_write_gate'
 export const RESTORE_WRITE_LEASE_PREFIX = '__manbanpai_write_lease__'
 export const RESTORE_OBJECT_ROOT = '__mb_generation/'
 
-export const RESTORE_WRITE_LEASE_TTL_MS = 15 * 60 * 1000
-export const RESTORE_WRITE_LOCK_TTL_MS = 10 * 60 * 1000
+export const RESTORE_WRITE_LEASE_TTL_MS = 60 * 60 * 1000
+export const RESTORE_WRITE_LOCK_TTL_MS = 30 * 60 * 1000
 
 export type RestoreControl = {
   activePrefix:string
