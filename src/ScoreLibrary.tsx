@@ -4,7 +4,7 @@ type ScoreType = 'piano' | 'guitar-vocal' | 'guitar-fingerstyle'
 import { getCanonicalMusicXmlData } from './musicDataModel'
 import { useCloudSession } from './CloudAuthGate'
 import { ManbanpaiThemeToggle } from './ManbanpaiTheme'
-import { parseFullBackupTar, writeFullBackupTar, type FullBackupManifest, type FullBackupDatabase, type FullBackupObject } from './fullBackup'
+import { databasePageArchiveName, FULL_BACKUP_D1_PAGE_SIZE, parseFullBackupTar, writeFullBackupTar, type FullBackupManifest, type FullBackupDatabase, type FullBackupObject } from './fullBackup'
 
 type ScoreRecord = {
   id: string
@@ -843,7 +843,7 @@ export default function ScoreLibrary() {
     setLibraryOperationMessage('正在讀取 D1 資料與 R2 全部物件清單…')
     let writable:any = null
     try {
-      const database = await fullBackupJson<FullBackupDatabase>('database')
+      const database = await fullBackupJson<FullBackupDatabase>('database-schema')
       const rawObjects = await listFullBackupObjects()
       const objects:FullBackupObject[] = rawObjects.map((item,index)=>({
         ...item,
@@ -854,15 +854,25 @@ export default function ScoreLibrary() {
         version:1,
         createdAt:new Date().toISOString(),
         schemaSignature:database.schemaSignature,
-        databaseTables:database.tables.map(table=>({name:table.name,columns:table.columns,rowCount:table.rows.length})),
+        databaseTables:database.tables,
+        databasePageSize:FULL_BACKUP_D1_PAGE_SIZE,
         objects,
         totals:{objectCount:objects.length,bytes:objects.reduce((sum,item)=>sum+item.size,0)}
       }
       writable = await fileHandle.createWritable()
-      await writeFullBackupTar(writable,manifest,database,async key=>{
+      await writeFullBackupTar(writable,manifest,database,async (table,offset,limit)=>{
+        const page = await fullBackupJson<{rows:Array<Record<string,unknown>>}>(
+          'database-table',{table,offset:String(offset),limit:String(limit)}
+        )
+        return page.rows
+      },async key=>{
         return await fetch(fullBackupUrl('object',{key}),{credentials:'same-origin',cache:'no-store'})
-      },(completed,total,key)=>{
-        setLibraryOperationMessage('正在備份 R2：'+completed.toLocaleString()+' / '+total.toLocaleString()+' 件 · '+key)
+      },(kind,completed,total,label)=>{
+        setLibraryOperationMessage(
+          kind === 'database'
+            ? '正在備份 D1：'+completed.toLocaleString()+' / '+total.toLocaleString()+' 頁 · '+label
+            : '正在備份 R2：'+completed.toLocaleString()+' / '+total.toLocaleString()+' 件 · '+label
+        )
       })
       const sizeGb = manifest.totals.bytes / (1024*1024*1024)
       setLibraryOperationMessage('完整備份完成：D1 '+database.tables.length+' 張資料表、R2 '+objects.length.toLocaleString()+' 個物件（原始資料約 '+sizeGb.toFixed(2)+' GiB）。檔案已儲存到你選擇的位置。')
@@ -884,13 +894,15 @@ export default function ScoreLibrary() {
       const manifest = archive.manifest
       const database = archive.database
       const objects = archive.objects
+      const databasePages = archive.databasePages
       if (manifest.format !== 'ManbanpaiFullBackup' || manifest.version !== 1) throw new Error('不支援這個完整備份格式或版本。')
       if (!Array.isArray(manifest.objects) || !Array.isArray(manifest.databaseTables) ||
-          manifest.objects.length !== manifest.totals?.objectCount || objects.size !== manifest.objects.length) {
-        throw new Error('備份 Manifest 與實際 TAR 內容數量不一致。')
+          manifest.objects.length !== manifest.totals?.objectCount || objects.size !== manifest.objects.length ||
+          manifest.databasePageSize !== FULL_BACKUP_D1_PAGE_SIZE) {
+        throw new Error('備份 Manifest 與實際 TAR 內容數量不一致，或 D1 分頁版本不相容。')
       }
       if (database.schemaSignature !== manifest.schemaSignature || !Array.isArray(database.tables)) {
-        throw new Error('備份中的 D1 資料與 Manifest 不一致。')
+        throw new Error('備份中的 D1 Schema 與 Manifest 不一致。')
       }
       const currentSchema = await fullBackupJson<{schemaSignature:string}>('database-schema')
       if (currentSchema.schemaSignature !== manifest.schemaSignature) {
@@ -900,10 +912,27 @@ export default function ScoreLibrary() {
       if (database.tables.length !== manifest.databaseTables.length ||
           database.tables.some(table=>{
             const expected = tableSummary.get(table.name)
-            return !expected || expected.rowCount !== table.rows.length ||
-              expected.columns.join('|') !== table.columns.join('|')
+            return !expected || expected.rowCount !== table.rowCount ||
+              expected.pageCount !== table.pageCount || expected.columns.join('|') !== table.columns.join('|')
           })) {
         throw new Error('備份中的 D1 資料表清單、欄位或資料列數不一致。')
+      }
+      const expectedPageTotal = manifest.databaseTables.reduce((sum,table)=>sum+table.pageCount,0)
+      if (databasePages.size !== expectedPageTotal) throw new Error('備份中的 D1 分頁數量不完整。')
+      for (let tableIndex=0;tableIndex<manifest.databaseTables.length;tableIndex++) {
+        const table = manifest.databaseTables[tableIndex]
+        for (let pageIndex=0;pageIndex<table.pageCount;pageIndex++) {
+          const pageBlob = databasePages.get(databasePageArchiveName(tableIndex,pageIndex))
+          if (!pageBlob) throw new Error('缺少 D1 資料分頁：'+table.name+'。')
+          let rows:unknown
+          try { rows = JSON.parse(await pageBlob.text()) } catch { throw new Error('D1 資料分頁 JSON 損毀：'+table.name+'。') }
+          const expectedCount = Math.min(FULL_BACKUP_D1_PAGE_SIZE,table.rowCount-pageIndex*FULL_BACKUP_D1_PAGE_SIZE)
+          if (!Array.isArray(rows) || rows.length !== expectedCount ||
+              rows.some(row=>!row || typeof row !== 'object' || Array.isArray(row) ||
+                Object.keys(row).sort().join('|') !== [...table.columns].sort().join('|'))) {
+            throw new Error('D1 資料分頁筆數或欄位不符：'+table.name+'。')
+          }
+        }
       }
       const objectKeys = new Set<string>()
       for (let index=0;index<manifest.objects.length;index++) {
@@ -984,14 +1013,20 @@ export default function ScoreLibrary() {
         body:JSON.stringify({schemaSignature:manifest.schemaSignature})
       })
       databaseReset = true
-      for (const table of database.tables) {
-        for (let offset=0;offset<table.rows.length;offset+=50) {
-          const rows = table.rows.slice(offset,offset+50)
+      for (let tableIndex=0;tableIndex<database.tables.length;tableIndex++) {
+        const table = database.tables[tableIndex]
+        let restored = 0
+        for (let pageIndex=0;pageIndex<table.pageCount;pageIndex++) {
+          const pageBlob = databasePages.get(databasePageArchiveName(tableIndex,pageIndex))
+          if (!pageBlob) throw new Error('缺少 D1 資料分頁：'+table.name+'。')
+          const rows = JSON.parse(await pageBlob.text()) as Array<Record<string,unknown>>
           await fullBackupJson('restore-database-table',{table:table.name},{
             method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({rows})
           })
-          setLibraryOperationMessage('正在還原 D1：'+table.name+' · '+Math.min(offset+rows.length,table.rows.length).toLocaleString()+' / '+table.rows.length.toLocaleString()+' 筆')
+          restored += rows.length
+          setLibraryOperationMessage('正在還原 D1：'+table.name+' · '+restored.toLocaleString()+' / '+table.rowCount.toLocaleString()+' 筆')
         }
+        if (restored !== table.rowCount) throw new Error('D1 資料表還原筆數不符：'+table.name+'。')
       }
       const extras = liveObjects.map(item=>item.key).filter(key=>!objectKeys.has(key))
       for (let offset=0;offset<extras.length;offset+=500) {
@@ -1001,7 +1036,7 @@ export default function ScoreLibrary() {
         })
       }
       const counts = await fullBackupJson<{tables:Array<{name:string;count:number}>}>('database-counts')
-      const mismatched = database.tables.filter(table=>counts.tables.find(item=>item.name===table.name)?.count !== table.rows.length)
+      const mismatched = database.tables.filter(table=>counts.tables.find(item=>item.name===table.name)?.count !== table.rowCount)
       if (mismatched.length) throw new Error('D1 還原後資料列數核對失敗：'+mismatched.map(table=>table.name).join('、'))
       setLibraryOperationMessage('完整還原成功。正在重新載入曲庫…')
       window.setTimeout(()=>window.location.reload(),900)
