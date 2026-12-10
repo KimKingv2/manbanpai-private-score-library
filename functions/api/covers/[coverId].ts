@@ -1,3 +1,4 @@
+import { getActiveStoragePrefix, withStoragePrefix } from '../../_lib/storage'
 import { getSession, isGuestNameAllowed, type CloudEnv } from '../../_lib/auth'
 interface Env extends CloudEnv {}
 type SharedCoverMetadata = { fileName:string; mimeType:string; sizeBytes:number; uploadedAt:number }
@@ -18,7 +19,8 @@ export const onRequest: PagesFunction<Env> = async ({ request, env, params }) =>
     if (!row?.value_json) return json({error:'找不到這張雲端封面。'},404)
     let metadata: SharedCoverMetadata
     try { metadata = JSON.parse(row.value_json) as SharedCoverMetadata } catch { return json({error:'封面資料格式不正確。'},500) }
-    const object = await env.DATA.get('shared-covers/' + id)
+    const storagePrefix = await getActiveStoragePrefix(env.DB)
+    const object = await env.DATA.get(withStoragePrefix(storagePrefix,'shared-covers/' + id))
     if (!object) return json({error:'雲端封面圖片不存在。'},404)
     const headers = new Headers()
     object.writeHttpMetadata(headers)
