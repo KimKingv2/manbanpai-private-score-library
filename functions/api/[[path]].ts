@@ -1,4 +1,4 @@
-import { getActiveStoragePrefix, withStoragePrefix } from '../_lib/storage'
+import { getActiveStoragePrefix, isValidStoragePrefix, RESTORE_CONTROL_KEY, withStoragePrefix } from '../_lib/storage'
 import { clearSessionCookie, getSession, makeSessionCookie, passwordMatches, cleanGuestName, isGuestNameAllowed, type CloudEnv } from '../_lib/auth'
 interface Env extends CloudEnv {}
 type Score = { id:string; title:string; artist?:string; coverUrl?:string; keySignature?:string; timeSignature?:string; tempoBpm?:string; measureCount?:string; fileUrl:string; type:'piano'|'guitar-vocal'|'guitar-fingerstyle'; category?:string; favorite?:boolean; updatedAt?:number; sourceFileName?:string }
@@ -106,9 +106,17 @@ export const onRequest: PagesFunction<Env> = async ({ request, env }) => {
       return json({ ok:true, id, name, fileUrl:`/api/files/${encodeURIComponent(id)}` }, 201)
     }
     if (parts[0] === 'files' && parts[1] && parts.length === 2 && method === 'GET') {
-      const meta = await env.DB.prepare('SELECT * FROM score_files WHERE id=?').bind(parts[1]).first<any>()
+      // Read the D1 metadata and active R2 generation pointer in one statement.
+      // A restore cutover between two separate SELECTs could otherwise mix generations.
+      const meta = await env.DB.prepare(
+        `SELECT files.*, COALESCE(json_extract(storage.value_json,'$.activePrefix'),'') AS active_prefix
+         FROM score_files AS files
+         LEFT JOIN app_state AS storage ON storage.state_key=?
+         WHERE files.id=?`
+      ).bind(RESTORE_CONTROL_KEY,parts[1]).first<any>()
       if (!meta) return json({ error:'找不到曲譜檔案。' }, 404)
-      const storagePrefix = await getActiveStoragePrefix(env.DB)
+      const storagePrefix = String(meta.active_prefix || '')
+      if (!isValidStoragePrefix(storagePrefix)) return json({error:'目前 R2 儲存版本指標不正確，已停止讀取。'},500)
       const object = await env.DATA.get(withStoragePrefix(storagePrefix,meta.object_key))
       if (!object) return json({ error:'雲端曲譜物件不存在。' }, 404)
       if (url.searchParams.get('format') === 'json') {
