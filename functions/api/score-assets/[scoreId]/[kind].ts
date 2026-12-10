@@ -30,7 +30,7 @@ export const onRequest: PagesFunction<Env> = async ({ request, env, params }) =>
   const session = await getSession(request, env)
   if (!session) return json({error:'請先登入才能存取曲譜附件。'},401)
   if (session.role === 'guest' && !await isGuestNameAllowed(env.DB, session.name)) return json({error:'此名稱已關閉訪問。'},403)
-  if ((method === 'PUT' || method === 'DELETE') && session.role !== 'admin') return json({error:'只有管理員可以上傳或刪除曲譜附件。'},403)
+  if ((method === 'PUT' || method === 'POST' || method === 'DELETE') && session.role !== 'admin') return json({error:'只有管理員可以上傳或刪除曲譜附件。'},403)
 
   try {
     const row = await env.DB.prepare('SELECT value_json FROM app_state WHERE state_key=?').bind(stateKey).first<{value_json:string}>()
@@ -57,6 +57,24 @@ export const onRequest: PagesFunction<Env> = async ({ request, env, params }) =>
       await env.DB.prepare('INSERT INTO app_state(state_key,value_json,updated_at) VALUES(?,?,?) ON CONFLICT(state_key) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at').bind(stateKey,JSON.stringify(index),now()).run()
       if (previousObjectKey !== readableObjectKey) await env.DATA.delete(previousObjectKey)
       return json({ok:true,asset:{...metadata,url:`/api/score-assets/${encodeURIComponent(scoreId)}/${kind}`}},201)
+    }
+
+    if (method === 'POST') {
+      const metadata = index[kind]
+      if (!metadata) return json({error:'找不到這份曲譜的附件。'},404)
+      const previousObjectKey = metadata.objectKey || legacyObjectKey
+      if (previousObjectKey !== readableObjectKey) {
+        const source = await env.DATA.get(previousObjectKey)
+        if (!source) return json({error:'原有雲端附件不存在，無法重新命名。'},404)
+        await env.DATA.put(readableObjectKey,source.body,{httpMetadata:source.httpMetadata,customMetadata:source.customMetadata})
+        index[kind] = { ...metadata, objectKey:readableObjectKey }
+        await env.DB.prepare('UPDATE app_state SET value_json=?,updated_at=? WHERE state_key=?').bind(JSON.stringify(index),now(),stateKey).run()
+        await env.DATA.delete(previousObjectKey)
+      } else if (!metadata.objectKey) {
+        index[kind] = { ...metadata, objectKey:readableObjectKey }
+        await env.DB.prepare('UPDATE app_state SET value_json=?,updated_at=? WHERE state_key=?').bind(JSON.stringify(index),now(),stateKey).run()
+      }
+      return json({ok:true,asset:{...index[kind],url:`/api/score-assets/${encodeURIComponent(scoreId)}/${kind}`}})
     }
 
     if (method === 'DELETE') {
@@ -91,7 +109,7 @@ export const onRequest: PagesFunction<Env> = async ({ request, env, params }) =>
       headers.set('Content-Length',String(range?.length ?? object.size))
       return new Response(method === 'HEAD' ? null : object.body,{status,headers})
     }
-    return json({error:'不支援此附件操作。'},405,{Allow:'GET, HEAD, PUT, DELETE'})
+    return json({error:'不支援此附件操作。'},405,{Allow:'GET, HEAD, POST, PUT, DELETE'})
   } catch (error) {
     console.error('[慢半拍 score-assets]',scoreId,kind,error)
     return json({error:error instanceof Error ? error.message : '附件儲存服務發生錯誤。'},500)
