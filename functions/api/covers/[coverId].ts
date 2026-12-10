@@ -18,7 +18,7 @@ export const onRequest: PagesFunction<Env> = async ({ request, env, params }) =>
     // Read the cover metadata and active R2 generation from the same D1 snapshot.
     const row = await env.DB.prepare(
       `SELECT cover.value_json,
-              COALESCE(json_extract(storage.value_json,'$.activePrefix'),'') AS active_prefix
+              CASE WHEN storage.value_json IS NULL THEN '' WHEN json_valid(storage.value_json)=1 THEN CASE WHEN json_type(storage.value_json,'$.activePrefix')='text' THEN json_extract(storage.value_json,'$.activePrefix') ELSE '__INVALID_STORAGE_PREFIX__' END ELSE '__INVALID_STORAGE_PREFIX__' END AS active_prefix
        FROM (SELECT 1) AS singleton
        LEFT JOIN app_state AS cover ON cover.state_key=?
        LEFT JOIN app_state AS storage ON storage.state_key=?`
