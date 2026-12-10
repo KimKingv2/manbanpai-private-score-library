@@ -1,4 +1,4 @@
-import { getActiveStoragePrefix, withStoragePrefix } from '../../../_lib/storage'
+import { isValidStoragePrefix, RESTORE_CONTROL_KEY, withStoragePrefix } from '../../../_lib/storage'
 import { getSession, isGuestNameAllowed, type CloudEnv } from '../../../_lib/auth'
 interface Env extends CloudEnv {}
 type AssetKind = 'pdf'|'mp3'|'midi'
@@ -16,8 +16,6 @@ export const onRequest: PagesFunction<Env> = async ({ request, env, params }) =>
   if (!/^[A-Za-z0-9_-]{1,128}$/.test(scoreId) || !isAssetKind(kindText)) return json({error:'附件路徑格式不正確。'},400)
   const kind = kindText
   const objectKey = `score-assets/${scoreId}/${kind}`
-  const storagePrefix = await getActiveStoragePrefix(env.DB)
-  const physicalObjectKey = withStoragePrefix(storagePrefix,objectKey)
   const stateKey = `score-asset:${scoreId}`
   const session = await getSession(request, env)
   if (!session) return json({error:'請先登入才能存取曲譜附件。'},401)
@@ -25,7 +23,17 @@ export const onRequest: PagesFunction<Env> = async ({ request, env, params }) =>
   if ((method === 'PUT' || method === 'DELETE') && session.role !== 'admin') return json({error:'只有管理員可以上傳或刪除曲譜附件。'},403)
 
   try {
-    const row = await env.DB.prepare('SELECT value_json FROM app_state WHERE state_key=?').bind(stateKey).first<{value_json:string}>()
+    // Snapshot the attachment metadata and active R2 generation in one D1 statement.
+    const row = await env.DB.prepare(
+      `SELECT attachment.value_json,
+              COALESCE(json_extract(storage.value_json,'$.activePrefix'),'') AS active_prefix
+       FROM (SELECT 1) AS singleton
+       LEFT JOIN app_state AS attachment ON attachment.state_key=?
+       LEFT JOIN app_state AS storage ON storage.state_key=?`
+    ).bind(stateKey,RESTORE_CONTROL_KEY).first<{value_json:string | null;active_prefix:string | null}>()
+    const storagePrefix = String(row?.active_prefix || '')
+    if (!isValidStoragePrefix(storagePrefix)) return json({error:'目前 R2 儲存版本指標不正確，已停止讀取。'},500)
+    const physicalObjectKey = withStoragePrefix(storagePrefix,objectKey)
     let index: AssetIndex = {}
     try { if (row?.value_json) index = JSON.parse(row.value_json) as AssetIndex } catch { index = {} }
 
