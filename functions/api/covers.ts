@@ -1,3 +1,4 @@
+import { getActiveStoragePrefix, withStoragePrefix } from '../../_lib/storage'
 import { getSession, isGuestNameAllowed, type CloudEnv } from '../_lib/auth'
 interface Env extends CloudEnv {}
 type SharedCoverMetadata = { fileName:string; mimeType:string; sizeBytes:number; uploadedAt:number; sha256:string }
@@ -71,11 +72,12 @@ export const onRequest: PagesFunction<Env> = async ({ request, env }) => {
 
     const metadata: SharedCoverMetadata = {fileName:name || ('cover.' + ext),mimeType,sizeBytes:bytes.byteLength,uploadedAt:now(),sha256}
     const objectKey = 'shared-covers/' + id
-    await env.DATA.put(objectKey,bytes,{httpMetadata:{contentType:mimeType,cacheControl:'private, no-cache'},customMetadata:{fileName:metadata.fileName}})
+    const storagePrefix = await getActiveStoragePrefix(env.DB)
+    await env.DATA.put(withStoragePrefix(storagePrefix,objectKey),bytes,{httpMetadata:{contentType:mimeType,cacheControl:'private, no-cache'},customMetadata:{fileName:metadata.fileName}})
     try {
       await env.DB.prepare('INSERT INTO app_state(state_key,value_json,updated_at) VALUES(?,?,?)').bind('shared-cover:' + id,JSON.stringify(metadata),now()).run()
     } catch (error) {
-      await env.DATA.delete(objectKey).catch(() => undefined)
+      await env.DATA.delete(withStoragePrefix(storagePrefix,objectKey)).catch(() => undefined)
       throw error
     }
     return json({ok:true,cover:toCover(id,metadata)},201)
