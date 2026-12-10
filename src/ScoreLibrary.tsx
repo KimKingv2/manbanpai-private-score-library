@@ -919,9 +919,9 @@ export default function ScoreLibrary() {
       }
       if (!inventoryState) throw new Error('未能取得 D1 Generation 狀態。')
 
-      const stageById = new Map(inventoryState.stageTables.map(item=>[item.restoreId,item]))
-      const cleanupById = new Map(inventoryState.cleanup.map(item=>[item.restoreId,item]))
-      const multipartById = new Map(inventoryState.pendingMultipart.map(item=>[item.restoreId,item.count]))
+      const stageById = new Map(inventoryState.stageTables.map(item=>[item.restoreId,item] as const))
+      const cleanupById = new Map(inventoryState.cleanup.map(item=>[item.restoreId,item] as const))
+      const multipartById = new Map(inventoryState.pendingMultipart.map(item=>[item.restoreId,item.count] as const))
       const activeId = inventoryState.active?.kind === 'generation' ? inventoryState.active.restoreId : null
       const rollbackId = inventoryState.rollback?.kind === 'generation' ? inventoryState.rollback.restoreId : null
       const allIds = new Set<string>([
@@ -1950,8 +1950,7 @@ export default function ScoreLibrary() {
                 </div>
                 <div style={{marginTop:12,paddingTop:12,borderTop:'1px solid rgba(186,165,231,.16)',fontSize:12,lineHeight:1.8}}>
                   <div><strong>舊根目錄資料：</strong>{generationInventory.legacyObjects.objectCount.toLocaleString()} 件 · {formatGenerationBytes(generationInventory.legacyObjects.bytes)} · {
-                    generationInventory.state.active?.kind === 'legacy-root' ? '目前 Active' :
-                    generationInventory.state.rollback?.kind === 'legacy-root' ? '目前 Rollback' : '未納入 generation 指標，僅列示、不作清理候選'
+                    [generationInventory.state.active?.kind === 'legacy-root' ? 'Active' : '',generationInventory.state.rollback?.kind === 'legacy-root' ? 'Rollback' : ''].filter(Boolean).join('／') || '未納入 generation 指標，僅列示、不作清理候選'
                   }</div>
                   <div><strong>D1 回滾快照：</strong>{generationInventory.state.rollbackSnapshot.existingTables} / {generationInventory.state.rollbackSnapshot.requiredTables} 張 previous tables · {
                     generationInventory.state.rollbackSnapshot.ready ? '資料表齊備' : '尚未完整／目前不可確認'
@@ -1983,7 +1982,7 @@ export default function ScoreLibrary() {
                             <span>R2 {item.objectCount.toLocaleString()} 件 · {formatGenerationBytes(item.bytes)}</span>
                             <span title={item.stageTableNames.join(', ')}>D1 暫存 {item.stageTableCount} 張</span>
                             <span>Multipart {item.pendingMultipartCount}</span>
-                            <span>最新物件 {item.newestUploadedAt ? new Date(item.newestUploadedAt).toLocaleString() : '未知'}</span>
+                            <span>物件時間 {item.oldestUploadedAt ? new Date(item.oldestUploadedAt).toLocaleString() : '未知'} ～ {item.newestUploadedAt ? new Date(item.newestUploadedAt).toLocaleString() : '未知'}</span>
                           </div>
                         </div>
                       )
