@@ -125,7 +125,8 @@ export const onRequest:PagesFunction<Env> = async ({request,env}) => {
       const object = await env.DATA.get(key)
       if (!object) return json({error:'備份所需的 R2 物件不存在：'+key},404)
       const headers = new Headers()
-      object.writeHttpMetadata(headers)
+      // Do not forward Content-Encoding here: Fetch could transparently decode it.
+      // The archive must contain the exact R2 object bytes; HTTP metadata travels in the manifest.
       headers.set('ETag',object.httpEtag)
       headers.set('Content-Length',String(object.size))
       headers.set('Cache-Control','no-store')
