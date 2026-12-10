@@ -348,7 +348,7 @@ export const onRequest:PagesFunction<Env> = async ({request,env}) => {
       const tables = []
       for (const table of schema.filter(item=>item.type === 'table' && item.name !== 'd1_migrations')) {
         const stageName = restoreStageTableName(restoreId,table.name)
-        if (!stageTableExists(schema,stageName)) return json({error:'D1 暫存資料表缺失：'+table.name},409)
+        if (!await internalTableExists(env,stageName)) return json({error:'D1 暫存資料表缺失：'+table.name},409)
         const count = await env.DB.prepare('SELECT COUNT(*) AS count FROM '+quoteIdentifier(stageName)).first<{count:number}>()
         tables.push({name:table.name,count:Number(count?.count)||0,columns:await getTableColumns(env,table.name)})
       }
@@ -388,7 +388,7 @@ export const onRequest:PagesFunction<Env> = async ({request,env}) => {
           return json({error:'備份資料表欄位與目前 Schema 不符：'+table.name},409)
         }
         const stageName = restoreStageTableName(body.restoreId,table.name)
-        if (!stageTableExists(schema,stageName)) return json({error:'D1 暫存資料表缺失：'+table.name},409)
+        if (!await internalTableExists(env,stageName)) return json({error:'D1 暫存資料表缺失：'+table.name},409)
         const count = await env.DB.prepare('SELECT COUNT(*) AS count FROM '+quoteIdentifier(stageName)).first<{count:number}>()
         if ((Number(count?.count)||0) !== expected.rowCount) return json({error:'D1 暫存資料列數不符：'+table.name},409)
 
