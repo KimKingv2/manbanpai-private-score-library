@@ -367,6 +367,14 @@ export const onRequest:PagesFunction<Env> = async ({request,env}) => {
         httpMetadata:httpMetadata as R2HTTPMetadata,
         customMetadata
       })
+      const markerKey = RESTORE_MULTIPART_PREFIX+body.restoreId+':'+upload.uploadId
+      try {
+        await env.DB.prepare('INSERT INTO app_state(state_key,value_json,updated_at) VALUES(?,?,?)')
+          .bind(markerKey,JSON.stringify({key:body.key,uploadId:upload.uploadId,createdAt:Date.now()}),Date.now()).run()
+      } catch (error) {
+        await upload.abort().catch(()=>undefined)
+        throw error
+      }
       return json({ok:true,key:body.key,uploadId:upload.uploadId})
     }
 
@@ -405,6 +413,8 @@ export const onRequest:PagesFunction<Env> = async ({request,env}) => {
       }
       const upload = env.DATA.resumeMultipartUpload(stagingStoragePrefix(body.restoreId)+body.key,body.uploadId)
       const object = await upload.complete(parts)
+      await env.DB.prepare('DELETE FROM app_state WHERE state_key=?')
+        .bind(RESTORE_MULTIPART_PREFIX+body.restoreId+':'+body.uploadId).run()
       return json({ok:true,key:body.key,size:object.size})
     }
 
@@ -417,6 +427,8 @@ export const onRequest:PagesFunction<Env> = async ({request,env}) => {
         return json({error:'這個暫存版本已是正式／回滾版本，或正在清理，不能終止分塊上傳。'},409)
       }
       await env.DATA.resumeMultipartUpload(stagingStoragePrefix(body.restoreId)+body.key,body.uploadId).abort()
+      await env.DB.prepare('DELETE FROM app_state WHERE state_key=?')
+        .bind(RESTORE_MULTIPART_PREFIX+body.restoreId+':'+body.uploadId).run()
       return json({ok:true})
     }
 
