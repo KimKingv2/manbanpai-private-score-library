@@ -9,7 +9,7 @@ export type RestoreControl = {
   rolledBackAt?:string
 }
 
-const EMPTY_CONTROL:RestoreControl = {activePrefix:''}
+const EMPTY_CONTROL:RestoreControl = {activePrefix:'',rollbackPrefix:null,restoreId:null}
 const VALID_PREFIX = /^__mb_generation\/[a-f0-9]{32}\/$/
 
 export async function getRestoreControl(db:D1Database):Promise<RestoreControl> {
