@@ -1942,18 +1942,34 @@ export default function ScoreLibrary() {
                   <span>·</span><span>報告時間 {new Date(generationInventory.scannedAt).toLocaleString()}</span>
                 </div>
                 <div style={{display:'flex',gap:14,flexWrap:'wrap',marginTop:10,fontSize:12}}>
-                  <span>Active：{generationInventory.generations.filter(item=>item.status==='active').length}</span>
-                  <span>Rollback：{generationInventory.generations.filter(item=>item.status==='rollback').length}</span>
+                  <span>Generation Active：{generationInventory.generations.filter(item=>item.status==='active').length}</span>
+                  <span>Generation Rollback：{generationInventory.generations.filter(item=>item.status==='rollback').length}</span>
                   <span>暫存／清理：{generationInventory.generations.filter(item=>item.status==='staging'||item.status==='cleanup').length}</span>
                   <span>待確認：{generationInventory.generations.filter(item=>item.status==='review').length}</span>
                   <span>Orphan 候選：{generationInventory.generations.filter(item=>item.status==='orphan-candidate').length}</span>
                 </div>
                 <div style={{marginTop:12,paddingTop:12,borderTop:'1px solid rgba(186,165,231,.16)',fontSize:12,lineHeight:1.8}}>
+                  <div><strong>Active 指標：</strong>{
+                    generationInventory.state.active?.kind === 'legacy-root' ? '舊根目錄' :
+                    generationInventory.state.active?.kind === 'generation' ? 'Generation '+generationInventory.state.active.restoreId :
+                    generationInventory.state.active?.kind === 'unknown' ? '格式未知，需人工確認' : '未設定'
+                  }</div>
+                  <div><strong>Rollback 指標：</strong>{
+                    generationInventory.state.rollback?.kind === 'legacy-root' ? '舊根目錄' :
+                    generationInventory.state.rollback?.kind === 'generation' ? 'Generation '+generationInventory.state.rollback.restoreId :
+                    generationInventory.state.rollback?.kind === 'unknown' ? '格式未知，需人工確認' : '無回滾版本'
+                  }</div>
                   <div><strong>舊根目錄資料：</strong>{generationInventory.legacyObjects.objectCount.toLocaleString()} 件 · {formatGenerationBytes(generationInventory.legacyObjects.bytes)} · {
                     [generationInventory.state.active?.kind === 'legacy-root' ? 'Active' : '',generationInventory.state.rollback?.kind === 'legacy-root' ? 'Rollback' : ''].filter(Boolean).join('／') || '未納入 generation 指標，僅列示、不作清理候選'
                   }</div>
                   <div><strong>D1 回滾快照：</strong>{generationInventory.state.rollbackSnapshot.existingTables} / {generationInventory.state.rollbackSnapshot.requiredTables} 張 previous tables · {
-                    generationInventory.state.rollbackSnapshot.ready ? '資料表齊備' : '尚未完整／目前不可確認'
+                    generationInventory.state.rollback
+                      ? generationInventory.state.rollbackSnapshot.ready
+                        ? '回滾快照齊備'
+                        : '警告：存在 Rollback 指標，但 previous tables 不完整，請勿清理並人工檢查'
+                      : generationInventory.state.rollbackSnapshot.existingTables === 0
+                        ? '尚無回滾指標，未建立 previous 快照（初始狀態）'
+                        : '目前無回滾指標，但有 previous tables 殘留，待人工確認'
                   }</div>
                   <div><strong>維護狀態：</strong>{generationInventory.state.maintenance.locked ? '維護鎖已開啟' : '維護鎖未開啟'} · 活躍寫入 {generationInventory.state.maintenance.activeWrites}</div>
                   <div><strong>保留政策：</strong>尚未設定保留份數或天數；本報告只列出候選，不會刪除。</div>
