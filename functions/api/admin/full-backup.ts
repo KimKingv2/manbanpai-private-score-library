@@ -1,11 +1,20 @@
 import { getSession, type CloudEnv } from '../../_lib/auth'
 import {
+  acquireRestoreWriteLock,
+  clearExpiredRestoreWriteLeases,
+  countActiveRestoreWriteLeases,
   getRestoreControl,
+  getRestoreWriteGate,
   isRestoreId,
+  releaseRestoreWriteLock,
   restorePreviousTableName,
   restoreStageTableName,
   stagingStoragePrefix,
   RESTORE_CONTROL_KEY,
+  RESTORE_WRITE_GATE_KEY,
+  RESTORE_WRITE_LEASE_PREFIX,
+  RESTORE_CLEANUP_PREFIX,
+  RESTORE_MULTIPART_PREFIX,
   RESTORE_OBJECT_ROOT
 } from '../../_lib/storage'
 
@@ -28,6 +37,38 @@ const isObjectKey = (value:unknown): value is string =>
 const isTableName = (value:unknown): value is string =>
   typeof value === 'string' && /^[A-Za-z_][A-Za-z0-9_]{0,62}$/.test(value)
 const APP_PAGE_SIZE = 10
+
+async function waitForApplicationWritesToDrain(env:Env,timeoutMs=10_000):Promise<number> {
+  const deadline = Date.now() + timeoutMs
+  while (true) {
+    await clearExpiredRestoreWriteLeases(env.DB)
+    const active = await countActiveRestoreWriteLeases(env.DB)
+    if (active === 0 || Date.now() >= deadline) return active
+    await new Promise(resolve=>setTimeout(resolve,100))
+  }
+}
+
+function appStateExportFilter():string {
+  return "state_key NOT IN (?,?) AND substr(state_key,1,?) <> ? AND substr(state_key,1,?) <> ? AND substr(state_key,1,?) <> ?"
+}
+
+function bindAppStateExportFilter(statement:D1PreparedStatement):D1PreparedStatement {
+  return statement.bind(
+    RESTORE_CONTROL_KEY,RESTORE_WRITE_GATE_KEY,
+    RESTORE_WRITE_LEASE_PREFIX.length,RESTORE_WRITE_LEASE_PREFIX,
+    RESTORE_CLEANUP_PREFIX.length,RESTORE_CLEANUP_PREFIX,
+    RESTORE_MULTIPART_PREFIX.length,RESTORE_MULTIPART_PREFIX
+  )
+}
+
+async function isStagingGenerationWritable(env:Env,restoreId:string):Promise<boolean> {
+  const prefix = stagingStoragePrefix(restoreId)
+  const control = await getRestoreControl(env.DB)
+  if (control.activePrefix === prefix || control.rollbackPrefix === prefix) return false
+  const cleanup = await env.DB.prepare('SELECT 1 AS present FROM app_state WHERE state_key=?')
+    .bind(RESTORE_CLEANUP_PREFIX+restoreId).first<{present:number}>()
+  return Number(cleanup?.present) !== 1
+}
 
 async function getSchema(env:Env):Promise<SchemaRow[]> {
   const result = await env.DB.prepare(
@@ -131,8 +172,8 @@ export const onRequest:PagesFunction<Env> = async ({request,env}) => {
         let countSql = 'SELECT COUNT(*) AS count FROM '+quoteIdentifier(table.name)
         let countStatement = env.DB.prepare(countSql)
         if (table.name === 'app_state') {
-          countSql += ' WHERE state_key <> ?'
-          countStatement = env.DB.prepare(countSql).bind(RESTORE_CONTROL_KEY)
+          countSql += ' WHERE '+appStateExportFilter()
+          countStatement = bindAppStateExportFilter(env.DB.prepare(countSql))
         }
         const countResult = await countStatement.first<{count:number}>()
         const rowCount = Number(countResult?.count) || 0
@@ -152,9 +193,9 @@ export const onRequest:PagesFunction<Env> = async ({request,env}) => {
       const schema = await getSchema(env)
       if (!schema.some(item=>item.type === 'table' && item.name === tableName)) return json({error:'找不到備份資料表。'},404)
       const quoted = quoteIdentifier(tableName)
-      const where = tableName === 'app_state' ? ' WHERE state_key <> ?' : ''
       const statement = tableName === 'app_state'
-        ? env.DB.prepare('SELECT * FROM '+quoted+where+' ORDER BY rowid LIMIT ? OFFSET ?').bind(RESTORE_CONTROL_KEY,limit,offset)
+        ? env.DB.prepare('SELECT * FROM '+quoted+' WHERE '+appStateExportFilter()+' ORDER BY rowid LIMIT ? OFFSET ?')
+          .bind(RESTORE_CONTROL_KEY,RESTORE_WRITE_GATE_KEY,RESTORE_WRITE_LEASE_PREFIX.length,RESTORE_WRITE_LEASE_PREFIX,RESTORE_CLEANUP_PREFIX.length,RESTORE_CLEANUP_PREFIX,RESTORE_MULTIPART_PREFIX.length,RESTORE_MULTIPART_PREFIX,limit,offset)
         : env.DB.prepare('SELECT * FROM '+quoted+' ORDER BY rowid LIMIT ? OFFSET ?').bind(limit,offset)
       const result = await statement.all<Record<string,unknown>>()
       return json({rows:result.results || []})
@@ -165,7 +206,8 @@ export const onRequest:PagesFunction<Env> = async ({request,env}) => {
       for (const table of await applicationTables(env)) {
         let statement = env.DB.prepare('SELECT COUNT(*) AS count FROM '+quoteIdentifier(table.name))
         if (table.name === 'app_state') {
-          statement = env.DB.prepare('SELECT COUNT(*) AS count FROM app_state WHERE state_key <> ?').bind(RESTORE_CONTROL_KEY)
+          statement = env.DB.prepare('SELECT COUNT(*) AS count FROM app_state WHERE '+appStateExportFilter())
+            .bind(RESTORE_CONTROL_KEY,RESTORE_WRITE_GATE_KEY,RESTORE_WRITE_LEASE_PREFIX.length,RESTORE_WRITE_LEASE_PREFIX,RESTORE_CLEANUP_PREFIX.length,RESTORE_CLEANUP_PREFIX,RESTORE_MULTIPART_PREFIX.length,RESTORE_MULTIPART_PREFIX)
         }
         const result = await statement.first<{count:number}>()
         tables.push({name:table.name,count:Number(result?.count) || 0})
@@ -215,18 +257,28 @@ export const onRequest:PagesFunction<Env> = async ({request,env}) => {
       for (const table of await applicationTables(env)) {
         if (!await internalTableExists(env,restorePreviousTableName(table.name))) { rollbackTablesReady = false; break }
       }
+      const gate = await getRestoreWriteGate(env.DB)
+      const maintenance = {
+        locked:gate.locked,
+        lockedAt:gate.lockedAt,
+        activeWrites:await countActiveRestoreWriteLeases(env.DB)
+      }
       return json({
         activeGeneration:!!control.activePrefix,
         activeRestoreId:control.restoreId || null,
         rollbackAvailable:control.rollbackPrefix !== null && rollbackTablesReady,
         committedAt:control.committedAt || null,
-        rolledBackAt:control.rolledBackAt || null
+        rolledBackAt:control.rolledBackAt || null,
+        maintenance
       })
     }
 
     if (method === 'POST' && action === 'restore-stage-init') {
       const body = await request.json() as {restoreId?:unknown;schemaSignature?:unknown}
       if (!isRestoreId(body.restoreId)) return json({error:'還原工作識別碼不正確。'},400)
+      if (!await isStagingGenerationWritable(env,body.restoreId)) {
+        return json({error:'這個暫存版本已是正式／回滾版本，或正在清理，不能重新初始化。'},409)
+      }
       const schema = await getSchema(env)
       if (body.schemaSignature !== await schemaSignature(schema)) {
         return json({error:'備份與目前網站 D1 Schema 不相容，尚未建立暫存資料。'},409)
@@ -249,6 +301,9 @@ export const onRequest:PagesFunction<Env> = async ({request,env}) => {
       if (!isRestoreId(restoreId) || !isTableName(tableName) || tableName === 'd1_migrations') {
         return json({error:'D1 暫存分頁參數不正確。'},400)
       }
+      if (!await isStagingGenerationWritable(env,restoreId)) {
+        return json({error:'這個暫存版本已是正式／回滾版本，或正在清理，不能再寫入。'},409)
+      }
       const schema = await getSchema(env)
       if (!schema.some(item=>item.type === 'table' && item.name === tableName)) return json({error:'備份中的資料表不存在於目前 Schema。'},409)
       const stageName = restoreStageTableName(restoreId,tableName)
@@ -256,6 +311,17 @@ export const onRequest:PagesFunction<Env> = async ({request,env}) => {
       const columns = await getTableColumns(env,tableName)
       const body = await request.json() as {rows?:unknown}
       const rows = validateRows(body.rows,columns,tableName)
+      if (tableName === 'app_state' && rows.some(row =>
+        row.state_key === RESTORE_CONTROL_KEY ||
+        row.state_key === RESTORE_WRITE_GATE_KEY ||
+        (typeof row.state_key === 'string' && (
+          row.state_key.startsWith(RESTORE_WRITE_LEASE_PREFIX) ||
+          row.state_key.startsWith(RESTORE_CLEANUP_PREFIX) ||
+          row.state_key.startsWith(RESTORE_MULTIPART_PREFIX)
+        ))
+      )) {
+        return json({error:'備份資料包含保留中的維護控制資料，拒絕寫入暫存表。'},400)
+      }
       const quotedColumns = columns.map(quoteIdentifier).join(',')
       const placeholders = columns.map(()=>'?').join(',')
       const insertSql = 'INSERT INTO '+quoteIdentifier(stageName)+' ('+quotedColumns+') VALUES ('+placeholders+')'
@@ -268,6 +334,9 @@ export const onRequest:PagesFunction<Env> = async ({request,env}) => {
       const restoreId = url.searchParams.get('restoreId')
       const key = url.searchParams.get('key')
       if (!isRestoreId(restoreId) || !isObjectKey(key)) return json({error:'R2 暫存物件參數不正確。'},400)
+      if (method === 'PUT' && !await isStagingGenerationWritable(env,restoreId)) {
+        return json({error:'這個暫存版本已是正式／回滾版本，或正在清理，不能再上傳。'},409)
+      }
       const physicalKey = stagingStoragePrefix(restoreId) + key
       if (physicalKey.length > 1024) return json({error:'加上暫存前綴後的 R2 Object Key 超過限制。'},400)
       if (method === 'HEAD') {
@@ -290,6 +359,9 @@ export const onRequest:PagesFunction<Env> = async ({request,env}) => {
     if (method === 'POST' && action === 'restore-stage-multipart-start') {
       const body = await request.json() as {restoreId?:unknown;key?:unknown;metadata?:string}
       if (!isRestoreId(body.restoreId) || !isObjectKey(body.key)) return json({error:'R2 Multipart 暫存參數不正確。'},400)
+      if (!await isStagingGenerationWritable(env,body.restoreId)) {
+        return json({error:'這個暫存版本已是正式／回滾版本，或正在清理，不能再建立分塊上傳。'},409)
+      }
       const physicalKey = stagingStoragePrefix(body.restoreId) + body.key
       if (physicalKey.length > 1024) return json({error:'加上暫存前綴後的 R2 Object Key 超過限制。'},400)
       const {httpMetadata,customMetadata} = parseMetadata(typeof body.metadata === 'string' ? body.metadata : null)
@@ -297,6 +369,14 @@ export const onRequest:PagesFunction<Env> = async ({request,env}) => {
         httpMetadata:httpMetadata as R2HTTPMetadata,
         customMetadata
       })
+      const markerKey = RESTORE_MULTIPART_PREFIX+body.restoreId+':'+upload.uploadId
+      try {
+        await env.DB.prepare('INSERT INTO app_state(state_key,value_json,updated_at) VALUES(?,?,?)')
+          .bind(markerKey,JSON.stringify({key:body.key,uploadId:upload.uploadId,createdAt:Date.now()}),Date.now()).run()
+      } catch (error) {
+        await upload.abort().catch(()=>undefined)
+        throw error
+      }
       return json({ok:true,key:body.key,uploadId:upload.uploadId})
     }
 
@@ -307,6 +387,9 @@ export const onRequest:PagesFunction<Env> = async ({request,env}) => {
       const partNumber = Number(url.searchParams.get('partNumber') || 0)
       if (!isRestoreId(restoreId) || !isObjectKey(key) || !uploadId || !Number.isInteger(partNumber) || partNumber < 1 || partNumber > 10000) {
         return json({error:'Multipart 分塊參數不正確。'},400)
+      }
+      if (!await isStagingGenerationWritable(env,restoreId)) {
+        return json({error:'這個暫存版本已是正式／回滾版本，或正在清理，不能再上傳分塊。'},409)
       }
       const declaredSize = Number(request.headers.get('Content-Length') || 0)
       if (declaredSize > 9*1024*1024) return json({error:'單一分塊不能超過 9 MB。'},413)
@@ -323,12 +406,17 @@ export const onRequest:PagesFunction<Env> = async ({request,env}) => {
           !Array.isArray(body.parts) || body.parts.length < 1 || body.parts.length > 10000) {
         return json({error:'Multipart 完成參數不正確。'},400)
       }
+      if (!await isStagingGenerationWritable(env,body.restoreId)) {
+        return json({error:'這個暫存版本已是正式／回滾版本，或正在清理，不能完成分塊上傳。'},409)
+      }
       const parts = body.parts.map((part:any)=>({partNumber:Number(part?.partNumber),etag:String(part?.etag || '')}))
       if (parts.some(part=>!Number.isInteger(part.partNumber) || part.partNumber < 1 || part.partNumber > 10000 || !part.etag)) {
         return json({error:'Multipart Part ETag 不正確。'},400)
       }
       const upload = env.DATA.resumeMultipartUpload(stagingStoragePrefix(body.restoreId)+body.key,body.uploadId)
       const object = await upload.complete(parts)
+      await env.DB.prepare('DELETE FROM app_state WHERE state_key=?')
+        .bind(RESTORE_MULTIPART_PREFIX+body.restoreId+':'+body.uploadId).run()
       return json({ok:true,key:body.key,size:object.size})
     }
 
@@ -337,7 +425,12 @@ export const onRequest:PagesFunction<Env> = async ({request,env}) => {
       if (!isRestoreId(body.restoreId) || !isObjectKey(body.key) || typeof body.uploadId !== 'string' || !body.uploadId) {
         return json({error:'Multipart 取消參數不正確。'},400)
       }
+      if (!await isStagingGenerationWritable(env,body.restoreId)) {
+        return json({error:'這個暫存版本已是正式／回滾版本，或正在清理，不能終止分塊上傳。'},409)
+      }
       await env.DATA.resumeMultipartUpload(stagingStoragePrefix(body.restoreId)+body.key,body.uploadId).abort()
+      await env.DB.prepare('DELETE FROM app_state WHERE state_key=?')
+        .bind(RESTORE_MULTIPART_PREFIX+body.restoreId+':'+body.uploadId).run()
       return json({ok:true})
     }
 
@@ -365,9 +458,9 @@ export const onRequest:PagesFunction<Env> = async ({request,env}) => {
       const schema = await getSchema(env)
       const signature = await schemaSignature(schema)
       if (body.schemaSignature !== signature) return json({error:'目前 D1 Schema 已變更，停止切換。'},409)
-      const control = await getRestoreControl(env.DB)
       const newPrefix = stagingStoragePrefix(body.restoreId)
-      if (control.activePrefix === newPrefix && control.restoreId === body.restoreId) {
+      const initialControl = await getRestoreControl(env.DB)
+      if (initialControl.activePrefix === newPrefix && initialControl.restoreId === body.restoreId) {
         return json({ok:true,alreadyCommitted:true,rollbackAvailable:true})
       }
       const tables = schema.filter(item=>item.type === 'table' && item.name !== 'd1_migrations')
@@ -380,7 +473,8 @@ export const onRequest:PagesFunction<Env> = async ({request,env}) => {
         supplied.set(raw.name,{columns:raw.columns as string[],rowCount:Number(raw.rowCount)})
       }
       if (supplied.size !== tables.length) return json({error:'備份資料表數量與目前 Schema 不符。'},409)
-      const statements:D1PreparedStatement[] = []
+
+      const validatedTables:Array<{name:string;columns:string[];stageName:string;previousName:string}> = []
       for (const table of tables) {
         const expected = supplied.get(table.name)
         const columns = await getTableColumns(env,table.name)
@@ -391,77 +485,209 @@ export const onRequest:PagesFunction<Env> = async ({request,env}) => {
         if (!await internalTableExists(env,stageName)) return json({error:'D1 暫存資料表缺失：'+table.name},409)
         const count = await env.DB.prepare('SELECT COUNT(*) AS count FROM '+quoteIdentifier(stageName)).first<{count:number}>()
         if ((Number(count?.count)||0) !== expected.rowCount) return json({error:'D1 暫存資料列數不符：'+table.name},409)
+        validatedTables.push({
+          name:table.name,
+          columns,
+          stageName,
+          previousName:restorePreviousTableName(table.name)
+        })
+      }
 
-        const previousName = restorePreviousTableName(table.name)
-        statements.push(env.DB.prepare('DROP TABLE IF EXISTS '+quoteIdentifier(previousName)))
-        statements.push(env.DB.prepare('CREATE TABLE '+quoteIdentifier(previousName)+' AS SELECT * FROM '+quoteIdentifier(table.name)))
-        statements.push(env.DB.prepare('DELETE FROM '+quoteIdentifier(table.name)))
+      // Close the application write gate atomically, then wait for every
+      // previously admitted mutation to finish before the D1/R2 cutover.
+      if (!await acquireRestoreWriteLock(env.DB,body.restoreId)) {
+        return json({error:'另一項還原／回滾操作正在進行，請稍後重試。',code:'RESTORE_IN_PROGRESS'},423)
+      }
+      try {
+        const activeWrites = await waitForApplicationWritesToDrain(env)
+        if (activeWrites > 0) {
+          return json({
+            error:'仍有寫入請求尚未完成，為避免資料競態已取消這次切換。請稍後重新執行還原。',
+            code:'WRITE_DRAIN_TIMEOUT',
+            activeWrites
+          },409)
+        }
+
+        const lockedSchema = await getSchema(env)
+        if (await schemaSignature(lockedSchema) !== signature) {
+          return json({error:'等待寫入排空期間 D1 Schema 已變更，停止切換。'},409)
+        }
+        const control = await getRestoreControl(env.DB)
+        if (control.activePrefix === newPrefix && control.restoreId === body.restoreId) {
+          return json({ok:true,alreadyCommitted:true,rollbackAvailable:true})
+        }
+        if (control.rollbackPrefix === newPrefix) {
+          return json({error:'這個版本仍被保留作為回滾版本，不能重新覆蓋。'},409)
+        }
+        const pendingMultipartPrefix = RESTORE_MULTIPART_PREFIX+body.restoreId+':'
+        const pendingMultipart = await env.DB.prepare(
+          'SELECT COUNT(*) AS count FROM app_state WHERE substr(state_key,1,?)=?'
+        ).bind(pendingMultipartPrefix.length,pendingMultipartPrefix).first<{count:number}>()
+        if (Number(pendingMultipart?.count)||0) {
+          return json({error:'此還原版本仍有未完成的 R2 Multipart 上傳，請先完成或取消分塊上傳。',code:'MULTIPART_UPLOAD_PENDING'},409)
+        }
+        const cleanupMarker = await env.DB.prepare('SELECT value_json FROM app_state WHERE state_key=?')
+          .bind(RESTORE_CLEANUP_PREFIX+body.restoreId).first<{value_json:string}>()
+        if (cleanupMarker) {
+          return json({error:'此還原版本已進入清理流程，不能再切換為正式版本。'},409)
+        }
+
+        const statements:D1PreparedStatement[] = []
+        for (const table of validatedTables) {
+          statements.push(env.DB.prepare('DROP TABLE IF EXISTS '+quoteIdentifier(table.previousName)))
+          if (table.name === 'app_state') {
+            statements.push(env.DB.prepare(
+              'CREATE TABLE '+quoteIdentifier(table.previousName)+' AS SELECT * FROM app_state WHERE '+appStateExportFilter()
+            ).bind(RESTORE_CONTROL_KEY,RESTORE_WRITE_GATE_KEY,RESTORE_WRITE_LEASE_PREFIX.length,RESTORE_WRITE_LEASE_PREFIX,RESTORE_CLEANUP_PREFIX.length,RESTORE_CLEANUP_PREFIX,RESTORE_MULTIPART_PREFIX.length,RESTORE_MULTIPART_PREFIX))
+            statements.push(env.DB.prepare(
+              'DELETE FROM app_state WHERE '+appStateExportFilter()
+            ).bind(RESTORE_CONTROL_KEY,RESTORE_WRITE_GATE_KEY,RESTORE_WRITE_LEASE_PREFIX.length,RESTORE_WRITE_LEASE_PREFIX,RESTORE_CLEANUP_PREFIX.length,RESTORE_CLEANUP_PREFIX,RESTORE_MULTIPART_PREFIX.length,RESTORE_MULTIPART_PREFIX))
+          } else {
+            statements.push(env.DB.prepare('CREATE TABLE '+quoteIdentifier(table.previousName)+' AS SELECT * FROM '+quoteIdentifier(table.name)))
+            statements.push(env.DB.prepare('DELETE FROM '+quoteIdentifier(table.name)))
+          }
+          statements.push(env.DB.prepare(
+            'INSERT INTO '+quoteIdentifier(table.name)+' ('+table.columns.map(quoteIdentifier).join(',')+') SELECT '+table.columns.map(quoteIdentifier).join(',')+' FROM '+quoteIdentifier(table.stageName)
+          ))
+        }
+        const nextControl = {
+          activePrefix:newPrefix,
+          rollbackPrefix:control.activePrefix,
+          restoreId:body.restoreId,
+          committedAt:new Date().toISOString()
+        }
         statements.push(env.DB.prepare(
-          'INSERT INTO '+quoteIdentifier(table.name)+' ('+columns.map(quoteIdentifier).join(',')+') SELECT '+columns.map(quoteIdentifier).join(',')+' FROM '+quoteIdentifier(stageName)
-        ))
+          'INSERT INTO app_state(state_key,value_json,updated_at) VALUES(?,?,?) ON CONFLICT(state_key) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at'
+        ).bind(RESTORE_CONTROL_KEY,JSON.stringify(nextControl),Date.now()))
+        await env.DB.batch(statements)
+        return json({ok:true,alreadyCommitted:false,rollbackAvailable:true,activeGeneration:true})
+      } finally {
+        try { await releaseRestoreWriteLock(env.DB,body.restoreId) }
+        catch (error) { console.error('[慢半拍完整備份] Failed to release restore write lock:',error) }
       }
-      const nextControl = {
-        activePrefix:newPrefix,
-        rollbackPrefix:control.activePrefix,
-        restoreId:body.restoreId,
-        committedAt:new Date().toISOString()
-      }
-      statements.push(env.DB.prepare(
-        'INSERT INTO app_state(state_key,value_json,updated_at) VALUES(?,?,?) ON CONFLICT(state_key) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at'
-      ).bind(RESTORE_CONTROL_KEY,JSON.stringify(nextControl),Date.now()))
-      await env.DB.batch(statements)
-      return json({ok:true,alreadyCommitted:false,rollbackAvailable:true,activeGeneration:true})
     }
 
     if (method === 'POST' && action === 'restore-rollback') {
-      const control = await getRestoreControl(env.DB)
-      if (control.rollbackPrefix === null) return json({error:'目前沒有可用的上一版本回滾資料。'},409)
-      const schema = await getSchema(env)
-      const tables = schema.filter(item=>item.type === 'table' && item.name !== 'd1_migrations')
-      const statements:D1PreparedStatement[] = []
-      for (const table of tables) {
-        const previousName = restorePreviousTableName(table.name)
-        if (!await internalTableExists(env,previousName)) return json({error:'上一版本 D1 快照缺失：'+table.name},409)
-        const columns = await getTableColumns(env,table.name)
-        statements.push(env.DB.prepare('DELETE FROM '+quoteIdentifier(table.name)))
+      const rollbackOwner = 'rollback:'+crypto.randomUUID().replace(/-/g,'')
+      if (!await acquireRestoreWriteLock(env.DB,rollbackOwner)) {
+        return json({error:'另一項還原／回滾操作正在進行，請稍後重試。',code:'RESTORE_IN_PROGRESS'},423)
+      }
+      try {
+        const activeWrites = await waitForApplicationWritesToDrain(env)
+        if (activeWrites > 0) {
+          return json({
+            error:'仍有寫入請求尚未完成，為避免資料競態已取消回滾。請稍後重試。',
+            code:'WRITE_DRAIN_TIMEOUT',
+            activeWrites
+          },409)
+        }
+        const control = await getRestoreControl(env.DB)
+        if (control.rollbackPrefix === null) return json({error:'目前沒有可用的上一版本回滾資料。'},409)
+        const schema = await getSchema(env)
+        const tables = schema.filter(item=>item.type === 'table' && item.name !== 'd1_migrations')
+        const statements:D1PreparedStatement[] = []
+        for (const table of tables) {
+          const previousName = restorePreviousTableName(table.name)
+          if (!await internalTableExists(env,previousName)) return json({error:'上一版本 D1 快照缺失：'+table.name},409)
+          const columns = await getTableColumns(env,table.name)
+          if (table.name === 'app_state') {
+            statements.push(env.DB.prepare(
+              'DELETE FROM app_state WHERE '+appStateExportFilter()
+            ).bind(RESTORE_CONTROL_KEY,RESTORE_WRITE_GATE_KEY,RESTORE_WRITE_LEASE_PREFIX.length,RESTORE_WRITE_LEASE_PREFIX,RESTORE_CLEANUP_PREFIX.length,RESTORE_CLEANUP_PREFIX,RESTORE_MULTIPART_PREFIX.length,RESTORE_MULTIPART_PREFIX))
+          } else {
+            statements.push(env.DB.prepare('DELETE FROM '+quoteIdentifier(table.name)))
+          }
+          statements.push(env.DB.prepare(
+            'INSERT INTO '+quoteIdentifier(table.name)+' ('+columns.map(quoteIdentifier).join(',')+') SELECT '+columns.map(quoteIdentifier).join(',')+' FROM '+quoteIdentifier(previousName)
+          ))
+        }
+        const nextControl = {
+          activePrefix:control.rollbackPrefix,
+          rollbackPrefix:null,
+          restoreId:null,
+          rolledBackAt:new Date().toISOString()
+        }
         statements.push(env.DB.prepare(
-          'INSERT INTO '+quoteIdentifier(table.name)+' ('+columns.map(quoteIdentifier).join(',')+') SELECT '+columns.map(quoteIdentifier).join(',')+' FROM '+quoteIdentifier(previousName)
-        ))
+          'INSERT INTO app_state(state_key,value_json,updated_at) VALUES(?,?,?) ON CONFLICT(state_key) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at'
+        ).bind(RESTORE_CONTROL_KEY,JSON.stringify(nextControl),Date.now()))
+        await env.DB.batch(statements)
+        return json({ok:true,rolledBack:true})
+      } finally {
+        try { await releaseRestoreWriteLock(env.DB,rollbackOwner) }
+        catch (error) { console.error('[慢半拍完整備份] Failed to release rollback write lock:',error) }
       }
-      const nextControl = {
-        activePrefix:control.rollbackPrefix,
-        rollbackPrefix:null,
-        restoreId:null,
-        rolledBackAt:new Date().toISOString()
-      }
-      statements.push(env.DB.prepare(
-        'INSERT INTO app_state(state_key,value_json,updated_at) VALUES(?,?,?) ON CONFLICT(state_key) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at'
-      ).bind(RESTORE_CONTROL_KEY,JSON.stringify(nextControl),Date.now()))
-      await env.DB.batch(statements)
-      return json({ok:true,rolledBack:true})
     }
 
     if (method === 'DELETE' && action === 'restore-stage-cleanup') {
       const restoreId = url.searchParams.get('restoreId')
       if (!isRestoreId(restoreId)) return json({error:'還原工作識別碼不正確。'},400)
       const prefix = stagingStoragePrefix(restoreId)
-      const control = await getRestoreControl(env.DB)
-      if (control.activePrefix === prefix || control.rollbackPrefix === prefix) {
-        return json({error:'這個儲存版本仍是正式使用版本或保留中的回滾版本，不能清理。'},409)
+      const cleanupOwner = 'cleanup:'+restoreId
+      if (!await acquireRestoreWriteLock(env.DB,cleanupOwner)) {
+        return json({error:'另一項還原／回滾／清理操作正在進行，請稍後重試。',code:'RESTORE_IN_PROGRESS'},423)
       }
-      const cursor = url.searchParams.get('cursor') || undefined
-      const result = await env.DATA.list({prefix,limit:500,...(cursor?{cursor}:{})})
-      const keys = (result.objects||[]).map(item=>item.key)
-      if (keys.length) await env.DATA.delete(keys)
-      if (!result.truncated) {
-        const schema = await getSchema(env)
-        const statements:D1PreparedStatement[] = []
-        for (const table of schema.filter(item=>item.type === 'table' && item.name !== 'd1_migrations')) {
-          statements.push(env.DB.prepare('DROP TABLE IF EXISTS '+quoteIdentifier(restoreStageTableName(restoreId,table.name))))
+      try {
+        const activeWrites = await waitForApplicationWritesToDrain(env)
+        if (activeWrites > 0) {
+          return json({error:'仍有寫入請求尚未完成，為避免資料競態已取消清理。請稍後重試。',code:'WRITE_DRAIN_TIMEOUT',activeWrites},409)
         }
-        if (statements.length) await env.DB.batch(statements)
+
+        const control = await getRestoreControl(env.DB)
+        if (control.activePrefix === prefix || control.rollbackPrefix === prefix) {
+          return json({error:'這個儲存版本仍是正式使用版本或保留中的回滾版本，不能清理。'},409)
+        }
+        const markerKey = RESTORE_CLEANUP_PREFIX+restoreId
+        const existingMarker = await env.DB.prepare('SELECT value_json FROM app_state WHERE state_key=?')
+          .bind(markerKey).first<{value_json:string}>()
+        if (existingMarker) {
+          try {
+            const marker = JSON.parse(existingMarker.value_json) as {status?:string}
+            if (marker.status === 'complete') return json({ok:true,deleted:0,truncated:false,alreadyCleaned:true})
+          } catch {
+            return json({error:'暫存清理標記格式不正確，已拒絕執行。'},500)
+          }
+        } else {
+          await env.DB.prepare('INSERT INTO app_state(state_key,value_json,updated_at) VALUES(?,?,?)')
+            .bind(markerKey,JSON.stringify({status:'cleaning',startedAt:new Date().toISOString()}),Date.now()).run()
+        }
+
+        // Abort unfinished multipart uploads recorded for this generation. The
+        // cleanup marker prevents a concurrent commit from activating this prefix.
+        const pendingMultipartPrefix = RESTORE_MULTIPART_PREFIX+restoreId+':'
+        const pendingUploads = await env.DB.prepare(
+          'SELECT state_key,value_json FROM app_state WHERE substr(state_key,1,?)=?'
+        ).bind(pendingMultipartPrefix.length,pendingMultipartPrefix).all<{state_key:string;value_json:string}>()
+        for (const uploadRow of pendingUploads.results || []) {
+          try {
+            const uploadMeta = JSON.parse(uploadRow.value_json) as {key?:unknown;uploadId?:unknown}
+            if (isObjectKey(uploadMeta.key) && typeof uploadMeta.uploadId === 'string' && uploadMeta.uploadId) {
+              await env.DATA.resumeMultipartUpload(prefix+uploadMeta.key,uploadMeta.uploadId).abort()
+            }
+          } catch (error) {
+            console.warn('[慢半拍完整備份] Could not abort a pending multipart upload during cleanup:',error)
+          }
+          await env.DB.prepare('DELETE FROM app_state WHERE state_key=?').bind(uploadRow.state_key).run()
+        }
+
+        const cursor = url.searchParams.get('cursor') || undefined
+        const result = await env.DATA.list({prefix,limit:500,...(cursor?{cursor}:{})})
+        const keys = (result.objects||[]).map(item=>item.key)
+        if (keys.length) await env.DATA.delete(keys)
+        if (!result.truncated) {
+          const schema = await getSchema(env)
+          const statements:D1PreparedStatement[] = []
+          for (const table of schema.filter(item=>item.type === 'table' && item.name !== 'd1_migrations')) {
+            statements.push(env.DB.prepare('DROP TABLE IF EXISTS '+quoteIdentifier(restoreStageTableName(restoreId,table.name))))
+          }
+          if (statements.length) await env.DB.batch(statements)
+          await env.DB.prepare('UPDATE app_state SET value_json=?,updated_at=? WHERE state_key=?')
+            .bind(JSON.stringify({status:'complete',completedAt:new Date().toISOString()}),Date.now(),markerKey).run()
+        }
+        return json({ok:true,deleted:keys.length,truncated:result.truncated,cursor:result.truncated?result.cursor:null})
+      } finally {
+        try { await releaseRestoreWriteLock(env.DB,cleanupOwner) }
+        catch (error) { console.error('[慢半拍完整備份] Failed to release cleanup write lock:',error) }
       }
-      return json({ok:true,deleted:keys.length,truncated:result.truncated,cursor:result.truncated?result.cursor:null})
     }
 
     return json({error:'找不到完整備份 API 路由。'},404)
