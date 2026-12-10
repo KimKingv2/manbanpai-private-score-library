@@ -689,7 +689,10 @@ export const onRequest:PagesFunction<Env> = async ({request,env}) => {
         }
         const nextControl = {
           activePrefix:newPrefix,
-          rollbackPrefix:control.activePrefix,
+          // A null active prefix means the current R2 data lives at the bucket root.
+          // Persist an explicit empty prefix so restore-finalize can safely clean that
+          // legacy root after the replacement generation passes all integrity checks.
+          rollbackPrefix:control.activePrefix ?? '',
           restoreId:body.restoreId,
           committedAt:new Date().toISOString()
         }
