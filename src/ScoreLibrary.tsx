@@ -1143,7 +1143,7 @@ export default function ScoreLibrary() {
       const requireObject = (key:string,label:string,expectedSize?:number) => {
         const item = objectByKey.get(key)
         if (!item) throw new Error('D1 引用的 R2 檔案未包含在備份中：'+label+'（'+key+'）。')
-        if (typeof expectedSize === 'number' && expectedSize > 0 && item.size !== expectedSize) {
+        if (typeof expectedSize === 'number' && expectedSize >= 0 && item.size !== expectedSize) {
           throw new Error('D1 與 R2 的檔案大小不一致：'+label+'。')
         }
       }
