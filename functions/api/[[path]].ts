@@ -1,3 +1,4 @@
+import { getActiveStoragePrefix, withStoragePrefix } from '../_lib/storage'
 import { clearSessionCookie, getSession, makeSessionCookie, passwordMatches, cleanGuestName, isGuestNameAllowed, type CloudEnv } from '../_lib/auth'
 interface Env extends CloudEnv {}
 type Score = { id:string; title:string; artist?:string; coverUrl?:string; keySignature?:string; timeSignature?:string; tempoBpm?:string; measureCount?:string; fileUrl:string; type:'piano'|'guitar-vocal'|'guitar-fingerstyle'; category?:string; favorite?:boolean; updatedAt?:number; sourceFileName?:string }
@@ -97,8 +98,9 @@ export const onRequest: PagesFunction<Env> = async ({ request, env }) => {
       const name = String(body.name||`${id}.musicxml`).slice(0,255)
       const mime = String(body.mimeType||'application/vnd.recordare.musicxml+xml').slice(0,150)
       const objectKey = `scores/${id}.musicxml`
+      const storagePrefix = await getActiveStoragePrefix(env.DB)
       const bytes = new TextEncoder().encode(body.text)
-      await env.DATA.put(objectKey, bytes, { httpMetadata:{ contentType:mime, cacheControl:'private, no-cache' } })
+      await env.DATA.put(withStoragePrefix(storagePrefix,objectKey), bytes, { httpMetadata:{ contentType:mime, cacheControl:'private, no-cache' } })
       await env.DB.prepare(`INSERT INTO score_files(id,name,mime_type,object_key,size_bytes,created_at) VALUES(?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,mime_type=excluded.mime_type,object_key=excluded.object_key,size_bytes=excluded.size_bytes`)
         .bind(id,name,mime,objectKey,bytes.byteLength,now()).run()
       return json({ ok:true, id, name, fileUrl:`/api/files/${encodeURIComponent(id)}` }, 201)
@@ -106,7 +108,8 @@ export const onRequest: PagesFunction<Env> = async ({ request, env }) => {
     if (parts[0] === 'files' && parts[1] && parts.length === 2 && method === 'GET') {
       const meta = await env.DB.prepare('SELECT * FROM score_files WHERE id=?').bind(parts[1]).first<any>()
       if (!meta) return json({ error:'找不到曲譜檔案。' }, 404)
-      const object = await env.DATA.get(meta.object_key)
+      const storagePrefix = await getActiveStoragePrefix(env.DB)
+      const object = await env.DATA.get(withStoragePrefix(storagePrefix,meta.object_key))
       if (!object) return json({ error:'雲端曲譜物件不存在。' }, 404)
       if (url.searchParams.get('format') === 'json') {
         return json({ id:meta.id, name:meta.name, mimeType:meta.mime_type, text:await object.text() })
@@ -121,7 +124,10 @@ export const onRequest: PagesFunction<Env> = async ({ request, env }) => {
     if (parts[0] === 'files' && parts[1] && parts.length === 2 && method === 'DELETE') {
       if (!isAdmin) return json({ error:'只有管理員可以刪除曲譜檔案。' }, 403)
       const meta = await env.DB.prepare('SELECT object_key FROM score_files WHERE id=?').bind(parts[1]).first<{object_key:string}>()
-      if (meta) await env.DATA.delete(meta.object_key)
+      if (meta) {
+        const storagePrefix = await getActiveStoragePrefix(env.DB)
+        await env.DATA.delete(withStoragePrefix(storagePrefix,meta.object_key))
+      }
       await env.DB.prepare('DELETE FROM score_files WHERE id=?').bind(parts[1]).run()
       return json({ ok:true })
     }
