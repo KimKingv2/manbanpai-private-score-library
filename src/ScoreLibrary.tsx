@@ -4,6 +4,7 @@ type ScoreType = 'piano' | 'guitar-vocal' | 'guitar-fingerstyle'
 import { getCanonicalMusicXmlData } from './musicDataModel'
 import { useCloudSession } from './CloudAuthGate'
 import { ManbanpaiThemeToggle } from './ManbanpaiTheme'
+import { parseFullBackupTar, writeFullBackupTar, type FullBackupManifest, type FullBackupDatabase, type FullBackupObject } from './fullBackup'
 
 type ScoreRecord = {
   id: string
@@ -338,6 +339,46 @@ async function loadScoreAssetsMap(): Promise<ScoreAssetsMap> {
   } catch { return {} }
 }
 
+
+type FullBackupApiObject = Omit<FullBackupObject,'archiveName'>
+function fullBackupUrl(action:string,params:Record<string,string>={}) {
+  const url = new URL('/api/admin/full-backup',window.location.origin)
+  url.searchParams.set('action',action)
+  for (const [key,value] of Object.entries(params)) url.searchParams.set(key,value)
+  return url.pathname + url.search
+}
+async function fullBackupJson<T=any>(action:string,params:Record<string,string>={},init:RequestInit={}):Promise<T> {
+  const response = await fetch(fullBackupUrl(action,params),{...init,credentials:'same-origin',cache:'no-store'})
+  const payload = await response.json().catch(()=>({})) as T & {error?:string}
+  if (!response.ok) throw new Error(payload.error || '完整備份 API 失敗（HTTP '+response.status+'）。')
+  return payload
+}
+async function listFullBackupObjects():Promise<FullBackupApiObject[]> {
+  const all:FullBackupApiObject[] = []
+  let cursor = ''
+  do {
+    const page = await fullBackupJson<{objects:FullBackupApiObject[];truncated:boolean;cursor:string|null}>(
+      'objects',cursor ? {cursor}:{}
+    )
+    all.push(...(Array.isArray(page.objects) ? page.objects : []))
+    if (!page.truncated) break
+    if (!page.cursor || page.cursor === cursor) throw new Error('讀取 R2 物件清單時分頁游標無效。')
+    cursor = page.cursor
+  } while (true)
+  return all
+}
+function encodeBackupMetadata(value:unknown):string {
+  const bytes = new TextEncoder().encode(JSON.stringify(value))
+  let binary = ''
+  for (let offset=0;offset<bytes.length;offset+=0x8000) {
+    binary += String.fromCharCode(...bytes.subarray(offset,Math.min(offset+0x8000,bytes.length)))
+  }
+  return btoa(binary)
+}
+function fullBackupObjectMetadata(item:FullBackupObject) {
+  return {httpMetadata:item.httpMetadata || {},customMetadata:item.customMetadata || {}}
+}
+
 export default function ScoreLibrary() {
   const { role, name, logout } = useCloudSession()
   const isAdmin = role === 'admin'
@@ -373,6 +414,7 @@ export default function ScoreLibrary() {
   const [batchImportType, setBatchImportType] = useState<ScoreType>('piano')
   const batchFilesInputRef = useRef<HTMLInputElement | null>(null)
   const backupInputRef = useRef<HTMLInputElement | null>(null)
+  const fullBackupInputRef = useRef<HTMLInputElement | null>(null)
   const singleFileInputRef = useRef<HTMLInputElement | null>(null)
   const pdfFileInputRef = useRef<HTMLInputElement | null>(null)
   const mp3FileInputRef = useRef<HTMLInputElement | null>(null)
