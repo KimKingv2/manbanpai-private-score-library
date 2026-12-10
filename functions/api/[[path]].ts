@@ -1,4 +1,4 @@
-import { getActiveStoragePrefix, isValidStoragePrefix, RESTORE_CONTROL_KEY, withStoragePrefix } from '../_lib/storage'
+import { getActiveStoragePrefix, isRestoreInternalAppStateKey, isValidStoragePrefix, RESTORE_CONTROL_KEY, withStoragePrefix } from '../_lib/storage'
 import { clearSessionCookie, getSession, makeSessionCookie, passwordMatches, cleanGuestName, isGuestNameAllowed, type CloudEnv } from '../_lib/auth'
 interface Env extends CloudEnv {}
 type Score = { id:string; title:string; artist?:string; coverUrl?:string; keySignature?:string; timeSignature?:string; tempoBpm?:string; measureCount?:string; fileUrl:string; type:'piano'|'guitar-vocal'|'guitar-fingerstyle'; category?:string; favorite?:boolean; updatedAt?:number; sourceFileName?:string }
@@ -145,6 +145,7 @@ export const onRequest: PagesFunction<Env> = async ({ request, env }) => {
       if (!key || key.length > 2048) return json({ error:'state key 缺失或過長。' }, 400)
       const session = await getSession(request, env)
       const storageKey = session?.role === 'guest' ? `guest:${encodeURIComponent(session.name.toLocaleLowerCase())}:${key}` : key
+      if (isRestoreInternalAppStateKey(storageKey)) return json({ error:'此設定鍵保留給系統維護使用。' }, 403)
       const row = await env.DB.prepare('SELECT value_json FROM app_state WHERE state_key=?').bind(storageKey).first<{value_json:string}>()
       return json(row ? { found:true, value:JSON.parse(row.value_json) } : { found:false, value:null })
     }
@@ -153,6 +154,7 @@ export const onRequest: PagesFunction<Env> = async ({ request, env }) => {
       if (!key || key.length > 2048) return json({ error:'state key 缺失或過長。' }, 400)
       const session = await getSession(request, env)
       const storageKey = session?.role === 'guest' ? `guest:${encodeURIComponent(session.name.toLocaleLowerCase())}:${key}` : key
+      if (isRestoreInternalAppStateKey(storageKey)) return json({ error:'此設定鍵保留給系統維護使用。' }, 403)
       const body = await request.json() as { value:unknown }
       const valueJson = JSON.stringify(body.value ?? null)
       if (valueJson.length > 500_000) return json({ error:'狀態資料不能超過 500 KB。' }, 413)
