@@ -1,7 +1,7 @@
 import { isValidStoragePrefix, RESTORE_CONTROL_KEY, withStoragePrefix } from '../../_lib/storage'
 import { getSession, isGuestNameAllowed, type CloudEnv } from '../../_lib/auth'
 interface Env extends CloudEnv {}
-type SharedCoverMetadata = { fileName:string; mimeType:string; sizeBytes:number; uploadedAt:number }
+type SharedCoverMetadata = { fileName:string; mimeType:string; sizeBytes:number; uploadedAt:number; objectKey?:string }
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers:{'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store'} })
 
 export const onRequest: PagesFunction<Env> = async ({ request, env, params }) => {
@@ -28,7 +28,7 @@ export const onRequest: PagesFunction<Env> = async ({ request, env, params }) =>
     try { metadata = JSON.parse(row.value_json) as SharedCoverMetadata } catch { return json({error:'封面資料格式不正確。'},500) }
     const storagePrefix = String(row.active_prefix || '')
     if (!isValidStoragePrefix(storagePrefix)) return json({error:'目前 R2 儲存版本指標不正確，已停止讀取。'},500)
-    const object = await env.DATA.get(withStoragePrefix(storagePrefix,'shared-covers/' + id))
+    const object = await env.DATA.get(withStoragePrefix(storagePrefix,metadata.objectKey || ('shared-covers/' + id)))
     if (!object) return json({error:'雲端封面圖片不存在。'},404)
     const headers = new Headers()
     object.writeHttpMetadata(headers)
