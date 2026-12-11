@@ -34,6 +34,7 @@ type ScoreRecord = {
 type ScoreDraft = Omit<ScoreRecord, 'id' | 'updatedAt'>
 type AssetKind = 'pdf' | 'mp3' | 'midi'
 type StoredAssetInfo = { url: string; fileName: string; mimeType?: string; sizeBytes?: number; uploadedAt?: number }
+type ScoreStorageContext = { scoreId:string; title:string; artist?:string; type:ScoreType }
 type ScoreAssetsMap = Record<string, Partial<Record<AssetKind, StoredAssetInfo>>>
 type SharedCover = { id:string; url:string; fileName:string; mimeType:string; sizeBytes:number; uploadedAt:number }
 type TypeFilter = 'all' | ScoreType
@@ -85,9 +86,10 @@ async function getLocalStoredScoreFile(id: string): Promise<StoredScoreFile | nu
   } finally { db.close() }
 }
 
-async function putStoredScoreFile(file: StoredScoreFile): Promise<void> {
+async function putStoredScoreFile(file: StoredScoreFile, storage?: ScoreStorageContext): Promise<void> {
   const response = await fetch(`/api/files/${encodeURIComponent(file.id)}`, {
-    method: 'PUT', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(file),
+    method: 'PUT', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ...file, ...(storage ? { storage } : {}) }),
   })
   if (!response.ok) throw new Error(`上傳雲端 MusicXML 失敗（HTTP ${response.status}）。`)
 }
@@ -504,7 +506,7 @@ export default function ScoreLibrary() {
               const oldId = fileUrl.slice(LEGACY_SCORE_FILE_PREFIX.length)
               const localFile = await getLocalStoredScoreFile(oldId)
               if (!localFile) { migrationNotes.push(`「${score.title}」本機 MusicXML 副本不存在，未遷移`); continue }
-              await putStoredScoreFile({ ...localFile, id: oldId })
+              await putStoredScoreFile({ ...localFile, id: oldId }, { scoreId:score.id, title:score.title, artist:score.artist ?? '', type:score.type })
               fileUrl = `${SCORE_FILE_PREFIX}${oldId}`
               sourceFileName = localFile.name
             } else if (!fileUrl.startsWith(SCORE_FILE_PREFIX) && fileUrl && fileUrl !== '/scores/') {
@@ -516,7 +518,7 @@ export default function ScoreLibrary() {
                 if (!/<score-partwise|<score-timewise/i.test(text)) throw new Error('內容不是可讀取的 MusicXML')
                 const newId = createId()
                 const guessedName = sourceFileName || fileUrl.split('/').pop()?.split('?')[0] || `${score.title}.musicxml`
-                await putStoredScoreFile({ id:newId, name:guessedName, text, mimeType:'application/vnd.recordare.musicxml+xml' })
+                await putStoredScoreFile({ id:newId, name:guessedName, text, mimeType:'application/vnd.recordare.musicxml+xml' }, { scoreId:score.id, title:score.title, artist:score.artist ?? '', type:score.type })
                 fileUrl = `${SCORE_FILE_PREFIX}${newId}`
                 sourceFileName = guessedName
               } catch (error) {
@@ -786,12 +788,13 @@ export default function ScoreLibrary() {
           if (!/<(?:[\w.-]+:)?score-(?:partwise|timewise)\b/i.test(xmlText)) throw new Error('檔案內容不是有效的 MusicXML')
           const metadata = parseMusicXmlMetadata(xmlText, xmlFile.name)
           xmlId = createId()
-          await putStoredScoreFile({ id:xmlId, name:xmlFile.name, text:xmlText, mimeType:xmlFile.type || 'application/vnd.recordare.musicxml+xml' })
+          const storage: ScoreStorageContext = { scoreId, title:metadata.title || removeMusicXmlExtension(xmlFile.name), artist:metadata.artist, type:selectedType }
+          await putStoredScoreFile({ id:xmlId, name:xmlFile.name, text:xmlText, mimeType:xmlFile.type || 'application/vnd.recordare.musicxml+xml' }, { ...storage, scoreId:xmlId })
 
           const uploaded: Partial<Record<AssetKind, StoredAssetInfo>> = {}
-          uploaded.pdf = await uploadScoreAsset(scoreId, 'pdf', bundle.pdf!)
-          uploaded.mp3 = await uploadScoreAsset(scoreId, 'mp3', bundle.mp3!)
-          uploaded.midi = await uploadScoreAsset(scoreId, 'midi', bundle.midi!)
+          uploaded.pdf = await uploadScoreAsset(scoreId, 'pdf', bundle.pdf!, storage)
+          uploaded.mp3 = await uploadScoreAsset(scoreId, 'mp3', bundle.mp3!, storage)
+          uploaded.midi = await uploadScoreAsset(scoreId, 'midi', bundle.midi!, storage)
           importedAssets[scoreId] = uploaded
           imported.push({
             id:scoreId,
@@ -1172,14 +1175,14 @@ export default function ScoreLibrary() {
                 const id = row.state_key.slice('shared-cover:'.length)
                 let metadata:any = {}
                 try { metadata = JSON.parse(String(row.value_json || '{}')) } catch { throw new Error('封面索引 JSON 損毀：'+id+'。') }
-                requireObject('shared-covers/'+id,'封面 '+id,Number(metadata.sizeBytes)||undefined)
+                requireObject(typeof metadata.objectKey === 'string' ? metadata.objectKey : 'shared-covers/'+id,'封面 '+id,Number(metadata.sizeBytes)||undefined)
               } else if (row.state_key.startsWith('score-asset:')) {
                 const scoreId = row.state_key.slice('score-asset:'.length)
                 let metadata:any = {}
                 try { metadata = JSON.parse(String(row.value_json || '{}')) } catch { throw new Error('曲譜附件索引 JSON 損毀：'+scoreId+'。') }
                 for (const kind of ['pdf','mp3','midi']) {
                   if (metadata?.[kind]) requireObject(
-                    'score-assets/'+scoreId+'/'+kind,
+                    (typeof metadata[kind].objectKey === 'string' ? metadata[kind].objectKey : 'score-assets/'+scoreId+'/'+kind),
                     scoreId+' '+kind,
                     Number(metadata[kind].sizeBytes)||undefined
                   )
@@ -1454,7 +1457,7 @@ export default function ScoreLibrary() {
           if (typeof embeddedText === 'string') {
             const newFileId = createId()
             const embeddedName = typeof embedded === 'string' ? sourceFileName : (embedded.name || sourceFileName || `${normalizedTitle}.musicxml`)
-            await putStoredScoreFile({ id: newFileId, name: embeddedName, text: embeddedText, mimeType: typeof embedded === 'string' ? undefined : embedded.mimeType })
+            await putStoredScoreFile({ id: newFileId, name: embeddedName, text: embeddedText, mimeType: typeof embedded === 'string' ? undefined : embedded.mimeType }, { scoreId:newRecordId, title:normalizedTitle, artist:typeof item.artist === 'string' ? item.artist : '', type:item.type })
             fileUrl = `${SCORE_FILE_PREFIX}${newFileId}`
             sourceFileName = embeddedName
           } else {
@@ -1508,8 +1511,9 @@ export default function ScoreLibrary() {
     }
   }
 
-  async function uploadScoreAsset(scoreId: string, kind: AssetKind, file: File): Promise<StoredAssetInfo> {
-    const response = await fetch(`/api/score-assets/${encodeURIComponent(scoreId)}/${kind}?name=${encodeURIComponent(file.name)}`, {
+  async function uploadScoreAsset(scoreId: string, kind: AssetKind, file: File, storage: Omit<ScoreStorageContext,'scoreId'>): Promise<StoredAssetInfo> {
+    const params = new URLSearchParams({ name:file.name, title:storage.title, artist:storage.artist ?? '', type:storage.type })
+    const response = await fetch(`/api/score-assets/${encodeURIComponent(scoreId)}/${kind}?${params.toString()}`, {
       method:'PUT', credentials:'same-origin', headers:{ 'Content-Type': file.type || (kind === 'pdf' ? 'application/pdf' : kind === 'mp3' ? 'audio/mpeg' : 'audio/midi') }, body:file,
     })
     const payload = await response.json().catch(() => ({})) as { error?:string; asset?:StoredAssetInfo }
@@ -1618,10 +1622,28 @@ export default function ScoreLibrary() {
       if (!/<(?:[\w.-]+:)?score-(?:partwise|timewise)\b/i.test(xmlText)) {
         throw new Error('MusicXML 無法讀取或內容格式不正確。請重新選擇有效的 .musicxml / .xml 檔案。')
       }
+      if (fileUrl.startsWith(SCORE_FILE_PREFIX)) {
+        const xmlId = fileUrl.slice(SCORE_FILE_PREFIX.length)
+        const storedXml = await getStoredScoreFile(xmlId)
+        if (!storedXml) throw new Error('雲端 MusicXML 不存在，請重新選擇檔案。')
+        // Persist the final display name/type in the logical R2 key; the API applies the active generation prefix.
+        await putStoredScoreFile({ ...storedXml, text:xmlText }, { scoreId, title, artist, type:draft.type })
+      }
       const nextAssets: Partial<Record<AssetKind, StoredAssetInfo>> = { ...(scoreAssetsMap[scoreId] ?? {}) }
       for (const kind of ['pdf','mp3','midi'] as const) {
         const file = pendingAssetFiles[kind]
-        if (file) nextAssets[kind] = await uploadScoreAsset(scoreId, kind, file)
+        if (file) {
+          nextAssets[kind] = await uploadScoreAsset(scoreId, kind, file, { title, artist, type:draft.type })
+        } else if (currentAssets[kind]?.url) {
+          // Move existing cloud attachments server-side when the score title, artist or type changes.
+          const params = new URLSearchParams({ title, artist, type:draft.type })
+          const response = await fetch(`/api/score-assets/${encodeURIComponent(scoreId)}/${kind}?${params.toString()}`, {
+            method:'POST', credentials:'same-origin',
+          })
+          const payload = await response.json().catch(() => ({})) as { error?:string; asset?:StoredAssetInfo }
+          if (!response.ok) throw new Error(payload.error || `重新命名 ${ASSET_KIND_CONFIG[kind].label}失敗（HTTP ${response.status}）。`)
+          if (payload.asset) nextAssets[kind] = payload.asset
+        }
       }
       if (pendingCoverFile) {
         const uploadedCover = await uploadSharedCover(pendingCoverFile)
