@@ -20,7 +20,7 @@ export const onRequest: PagesFunction<Env> = async ({ request, env }) => {
         for (const kind of ['pdf','mp3','midi']) {
           const item = stored[kind]
           if (!item || typeof item.fileName !== 'string') continue
-          assets[kind] = { ...item, url:`/api/score-assets/${encodeURIComponent(scoreId)}/${kind}` }
+          assets[kind] = { fileName:item.fileName, mimeType:item.mimeType, sizeBytes:item.sizeBytes, uploadedAt:item.uploadedAt, url:`/api/score-assets/${encodeURIComponent(scoreId)}/${kind}` }
         }
         if (Object.keys(assets).length) map[scoreId] = assets
       } catch { /* ignore malformed attachment metadata without blocking the score library */ }
