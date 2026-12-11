@@ -128,6 +128,31 @@ GitHub Actions 工作流程位於 `.github/workflows/pages-deployment.yml`。當
 
 專案使用的鋼琴與吉他取樣音源具有各自的來源與授權條件。請保留 [`AUDIO_ATTRIBUTION.md`](./AUDIO_ATTRIBUTION.md) 中的資訊；若重新散布相關音源，也請遵守其授權要求。
 
+## R2 物件命名與舊資料相容
+
+新上傳或在管理員編輯時重新命名的曲譜檔案會使用可讀的目錄名稱，而不是直接把 UUID 當作物件名稱：
+
+```text
+Scores/
+├── Piano/
+│   └── 夢中的婚禮 - 理查德克萊德曼--a1b2c3d4/
+│       ├── MusicXML.musicxml
+│       ├── PDF.pdf
+│       ├── Audio.mp3
+│       └── MIDI.mid
+└── Guitar-Fingerstyle/
+
+Covers/
+└── 封面原始檔名--e5f6a7b8.webp
+```
+
+- 曲譜目錄由譜型、曲名、作者及 8 位短識別碼組成；完整 `scoreId` 仍是 D1／API 中的內部穩定識別碼。
+- MusicXML 使用既有 `score_files.object_key`；PDF／MP3／MIDI 及共用封面在既有 D1 Metadata 保存實際邏輯 Object Key，不新增資料表或欄位。
+- 新路徑會透過目前活動的 R2 Generation Prefix 定位；不會直接繞過還原版本指標。
+- 舊物件不會在部署時批次搬動。讀取與刪除優先使用已保存的 Object Key；未包含 Object Key 的舊 Metadata 仍回退至歷史路徑。
+- 編輯既有曲目並儲存時，MusicXML 與附件會在伺服器端搬移到新路徑；上傳時即使用可讀命名。原始檔名仍保存在 Metadata／曲目資料中。
+- 共用封面使用原始檔名加短碼；API 回應不暴露內部 R2 Object Key。
+
 ## 完整備份與覆蓋還原
 
 管理員頁面將完整資料保護收斂為兩個主要操作：
