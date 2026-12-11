@@ -23,7 +23,7 @@ assert.equal(safeObjectSegment('  ', 'fallback'),'fallback')
 
 const prefix=buildScoreObjectPrefix(context)
 assert.match(prefix,/^Scores\/Piano\//)
-assert.match(prefix,/--12345678$/)
+assert.match(prefix,/--5678abcd$/)
 assert.equal(buildMusicXmlObjectKey(context),prefix+'/MusicXML.musicxml')
 assert.equal(buildScoreAssetObjectKey(context,'pdf'),prefix+'/PDF.pdf')
 assert.equal(buildScoreAssetObjectKey(context,'mp3'),prefix+'/Audio.mp3')
