@@ -789,7 +789,7 @@ export default function ScoreLibrary() {
           const metadata = parseMusicXmlMetadata(xmlText, xmlFile.name)
           xmlId = createId()
           const storage: ScoreStorageContext = { scoreId, title:metadata.title || removeMusicXmlExtension(xmlFile.name), artist:metadata.artist, type:selectedType }
-          await putStoredScoreFile({ id:xmlId, name:xmlFile.name, text:xmlText, mimeType:xmlFile.type || 'application/vnd.recordare.musicxml+xml' }, { ...storage, scoreId:xmlId })
+          await putStoredScoreFile({ id:xmlId, name:xmlFile.name, text:xmlText, mimeType:xmlFile.type || 'application/vnd.recordare.musicxml+xml' }, storage)
 
           const uploaded: Partial<Record<AssetKind, StoredAssetInfo>> = {}
           uploaded.pdf = await uploadScoreAsset(scoreId, 'pdf', bundle.pdf!, storage)
