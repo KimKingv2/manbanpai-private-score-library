@@ -7,7 +7,8 @@
     "dev": "vite --host 127.0.0.1",
     "build": "vite build",
     "preview": "vite preview --host 127.0.0.1",
-    "test:backup": "node --experimental-strip-types scripts/test-full-backup.mjs"
+    "test:backup": "node --experimental-strip-types scripts/test-full-backup.mjs",
+    "test:object-naming": "node --experimental-strip-types scripts/test-object-naming.mjs"
   },
   "dependencies": {
     "opensheetmusicdisplay": "^1.9.2",

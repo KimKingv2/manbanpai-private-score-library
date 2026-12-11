@@ -1,7 +1,8 @@
 import { getActiveStoragePrefix, withStoragePrefix } from '../_lib/storage'
+import { buildCoverObjectKey } from '../_lib/object-naming'
 import { getSession, isGuestNameAllowed, type CloudEnv } from '../_lib/auth'
 interface Env extends CloudEnv {}
-type SharedCoverMetadata = { fileName:string; mimeType:string; sizeBytes:number; uploadedAt:number; sha256:string }
+type SharedCoverMetadata = { fileName:string; mimeType:string; sizeBytes:number; uploadedAt:number; sha256:string; objectKey?:string }
 const json = (body: unknown, status = 200, extra: Record<string,string> = {}) => new Response(JSON.stringify(body), { status, headers:{'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store',...extra} })
 const now = () => Date.now()
 const mimeByExtension: Record<string,string> = { jpg:'image/jpeg', jpeg:'image/jpeg', png:'image/png', webp:'image/webp', gif:'image/gif' }
@@ -14,7 +15,7 @@ function validImageSignature(ext: string, bytes: Uint8Array): boolean {
   return false
 }
 function toCover(id: string, metadata: SharedCoverMetadata) {
-  return { id, ...metadata, url:'/api/covers/' + encodeURIComponent(id) }
+  return { id, fileName:metadata.fileName, mimeType:metadata.mimeType, sizeBytes:metadata.sizeBytes, uploadedAt:metadata.uploadedAt, sha256:metadata.sha256, url:'/api/covers/' + encodeURIComponent(id) }
 }
 
 export const onRequest: PagesFunction<Env> = async ({ request, env }) => {
@@ -70,8 +71,8 @@ export const onRequest: PagesFunction<Env> = async ({ request, env }) => {
       } catch { /* Ignore malformed entries when checking for duplicate image bytes. */ }
     }
 
-    const metadata: SharedCoverMetadata = {fileName:name || ('cover.' + ext),mimeType,sizeBytes:bytes.byteLength,uploadedAt:now(),sha256}
-    const objectKey = 'shared-covers/' + id
+    const objectKey = buildCoverObjectKey(id,name || ('cover.' + ext))
+    const metadata: SharedCoverMetadata = {fileName:name || ('cover.' + ext),mimeType,sizeBytes:bytes.byteLength,uploadedAt:now(),sha256,objectKey}
     const storagePrefix = await getActiveStoragePrefix(env.DB)
     await env.DATA.put(withStoragePrefix(storagePrefix,objectKey),bytes,{httpMetadata:{contentType:mimeType,cacheControl:'private, no-cache'},customMetadata:{fileName:metadata.fileName}})
     try {

@@ -27,6 +27,8 @@ jobs:
         run: npm ci
       - name: Test backup integrity and TAR restore
         run: npm run test:backup
+      - name: Test readable R2 object naming
+        run: npm run test:object-naming
       - name: Build frontend
         run: npm run build
       - name: Bundle Pages Functions

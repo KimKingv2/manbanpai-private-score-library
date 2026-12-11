@@ -1,4 +1,5 @@
 import { getActiveStoragePrefix, isRestoreInternalAppStateKey, isValidStoragePrefix, RESTORE_CONTROL_KEY, withStoragePrefix } from '../_lib/storage'
+import { buildMusicXmlObjectKey, isScoreStorageContext } from '../_lib/object-naming'
 import { clearSessionCookie, getSession, makeSessionCookie, passwordMatches, cleanGuestName, isGuestNameAllowed, type CloudEnv } from '../_lib/auth'
 interface Env extends CloudEnv {}
 type Score = { id:string; title:string; artist?:string; coverUrl?:string; keySignature?:string; timeSignature?:string; tempoBpm?:string; measureCount?:string; fileUrl:string; type:'piano'|'guitar-vocal'|'guitar-fingerstyle'; category?:string; favorite?:boolean; updatedAt?:number; sourceFileName?:string }
@@ -92,17 +93,27 @@ export const onRequest: PagesFunction<Env> = async ({ request, env }) => {
 
     if (parts[0] === 'files' && parts[1] && parts.length === 2 && method === 'PUT') {
       if (!isAdmin) return json({ error:'只有管理員可以上傳曲譜檔案。' }, 403)
-      const body = await request.json() as { id?:string; name?:string; text?:string; mimeType?:string }
+      const body = await request.json() as { id?:string; name?:string; text?:string; mimeType?:string; storage?:unknown }
       if (typeof body.text !== 'string' || body.text.length > 80 * 1024 * 1024) return json({ error:'MusicXML 內容缺失或超過 80 MB。' }, 400)
       const id = parts[1]
       const name = String(body.name||`${id}.musicxml`).slice(0,255)
       const mime = String(body.mimeType||'application/vnd.recordare.musicxml+xml').slice(0,150)
-      const objectKey = `scores/${id}.musicxml`
+      const objectKey = isScoreStorageContext(body.storage) ? buildMusicXmlObjectKey(body.storage) : `scores/${id}.musicxml`
       const storagePrefix = await getActiveStoragePrefix(env.DB)
       const bytes = new TextEncoder().encode(body.text)
-      await env.DATA.put(withStoragePrefix(storagePrefix,objectKey), bytes, { httpMetadata:{ contentType:mime, cacheControl:'private, no-cache' } })
-      await env.DB.prepare(`INSERT INTO score_files(id,name,mime_type,object_key,size_bytes,created_at) VALUES(?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,mime_type=excluded.mime_type,object_key=excluded.object_key,size_bytes=excluded.size_bytes`)
-        .bind(id,name,mime,objectKey,bytes.byteLength,now()).run()
+      const previous = await env.DB.prepare('SELECT object_key FROM score_files WHERE id=?').bind(id).first<{object_key:string}>()
+      const physicalObjectKey = withStoragePrefix(storagePrefix,objectKey)
+      await env.DATA.put(physicalObjectKey, bytes, { httpMetadata:{ contentType:mime, cacheControl:'private, no-cache' } })
+      try {
+        await env.DB.prepare(`INSERT INTO score_files(id,name,mime_type,object_key,size_bytes,created_at) VALUES(?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,mime_type=excluded.mime_type,object_key=excluded.object_key,size_bytes=excluded.size_bytes`)
+          .bind(id,name,mime,objectKey,bytes.byteLength,now()).run()
+      } catch (error) {
+        if (!previous?.object_key || previous.object_key !== objectKey) await env.DATA.delete(physicalObjectKey).catch(() => undefined)
+        throw error
+      }
+      if (previous?.object_key && previous.object_key !== objectKey) {
+        await env.DATA.delete(withStoragePrefix(storagePrefix,previous.object_key)).catch(() => undefined)
+      }
       return json({ ok:true, id, name, fileUrl:`/api/files/${encodeURIComponent(id)}` }, 201)
     }
     if (parts[0] === 'files' && parts[1] && parts.length === 2 && method === 'GET') {
